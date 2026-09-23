@@ -30,6 +30,7 @@
 #include "freertos/event_groups.h"
 
 #include "driver/gpio.h"
+#include "driver/gpio_filter.h"   /* ESP32-S3 hardware GPIO glitch filter */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
@@ -72,7 +73,8 @@
 /* ============================================================
  * 2. Segmentation tunables
  * ============================================================ */
-#define DEBOUNCE_US               20000   /* 20 ms — buttons only */
+#define DEBOUNCE_US               20000   /* 20 ms — foot/trim/wiper buttons */
+#define STITCH_DEBOUNCE_US        2500    /* 2.5 ms — stitch pulses; max ~400 stitch/s well above 5000 SPM */
 #define STITCH_IDLE_MS_TO_ADJUST  300     /* no stitch pulse this long → adjust */
 #define PIECE_ABANDON_MS          60000   /* adjust this long → emit ABANDONED */
 #define MAX_SEGMENTS              32
@@ -84,8 +86,8 @@
  * ============================================================ */
 // #define WIFI_SSID       "SLT_FIBRE"
 // #define WIFI_PASS       "Anji@123"
-#define WIFI_SSID       "PEGASUS-2.4G.."
-#define WIFI_PASS       "SLT718712"
+#define WIFI_SSID       "Divor Automations"
+#define WIFI_PASS       "automations2021"
 #define WIFI_MAX_RETRY  5
 
 
@@ -477,11 +479,28 @@ static inline uint32_t millis(void)
  * ============================================================ */
 static void IRAM_ATTR stitch_pulse_isr_handler(void *arg)
 {
-    /* Single-wire pulse (no quadrature). Falling edge = 1 stitch. */
+    /* Single-wire pulse (no quadrature). Falling edge = 1 stitch.
+     *
+     * IDF quirk: on ESP32-S3 v6.0.x, GPIO_INTR_NEGEDGE combined with the
+     * hardware pin glitch filter can still deliver ISR calls on rising edges.
+     * Cheapest workaround: gate on the actual pin level. If we're being called
+     * and the pin is HIGH, this was the rising edge — reject.                 */
+    if (gpio_get_level(PIN_STITCH_PULSE) != 0) return;
+
+    static volatile int64_t last_edge_us = 0;
+    int64_t now_us   = esp_timer_get_time();
+    int64_t delta_us = now_us - last_edge_us;
+
+    if (delta_us < STITCH_DEBOUNCE_US) return;
+    last_edge_us = now_us;
+
+    /* Debug log — comment out once counts are stable. */
+    ESP_DRAM_LOGI("STITCH", "hit dt=%lldms", (long long)(delta_us / 1000));
+
     gpio_event_t evt = {
         .type  = EVT_STITCH,
         .value = 0,
-        .t_ms  = (uint32_t)(esp_timer_get_time() / 1000),
+        .t_ms  = (uint32_t)(now_us / 1000),
     };
     BaseType_t woken = pdFALSE;
     xQueueSendFromISR(event_queue, &evt, &woken);
@@ -725,10 +744,26 @@ static void gpio_setup(void)
     };
     gpio_config(&stitch_conf);
 
+    /* Hardware glitch filter — rejects pulses shorter than a few clock cycles
+     * (~20 ns) before the interrupt fires. Free protection against ultra-short
+     * noise spikes that even the 2.5 ms software debounce can't see because
+     * they're gone before the ISR entry timestamp is even taken. */
+    gpio_pin_glitch_filter_config_t filter_cfg = {
+        .clk_src  = GLITCH_FILTER_CLK_SRC_DEFAULT,
+        .gpio_num = PIN_STITCH_PULSE,
+    };
+    gpio_glitch_filter_handle_t filter_h = NULL;
+    if (gpio_new_pin_glitch_filter(&filter_cfg, &filter_h) == ESP_OK) {
+        gpio_glitch_filter_enable(filter_h);
+        ESP_LOGI(TAG, "hardware glitch filter enabled on GPIO %d", PIN_STITCH_PULSE);
+    } else {
+        ESP_LOGW(TAG, "gpio_new_pin_glitch_filter failed; running with software debounce only");
+    }
+
     /* Foot / trim / wiper: ANYEDGE with per-button debounce in the ISR. */
     uint64_t button_mask = (1ULL << PIN_FOOT) | (1ULL << PIN_TRIM) | (1ULL << PIN_WIPER);
     gpio_config_t btn_conf = {
-        .intr_type    = GPIO_INTR_ANYEDGE,
+        .intr_type    = GPIO_INTR_NEGEDGE,
         .pin_bit_mask = button_mask,
         .mode         = GPIO_MODE_INPUT,
         .pull_up_en   = GPIO_PULLUP_ENABLE,

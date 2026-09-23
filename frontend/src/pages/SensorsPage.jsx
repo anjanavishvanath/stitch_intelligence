@@ -55,6 +55,7 @@ export default function SensorsPage() {
                 </div>
                 <div className="page-actions">
                     <Link to="/dashboard" className="btn btn-ghost btn-sm">← Dashboard</Link>
+                    <Link to="/machines"  className="btn btn-ghost btn-sm">Machines</Link>
                     <button
                         type="button"
                         className={showForm ? "btn btn-secondary" : "btn btn-primary"}
@@ -169,10 +170,16 @@ function MachineCard({ device, pieces }) {
         ? (roll.avg_stitching_ratio * 100).toFixed(1) + "%"
         : "—";
 
+    // Prefer the paired machine's name; fall back to a placeholder if the device
+    // hasn't been paired yet.
+    const displayName = device.machine?.name
+        || device.device_name
+        || `Sensor #${device.id}`;
+
     return (
         <article className="sensor-card">
             <div className="sensor-card__head">
-                <h3>{device.device_name || `Machine #${device.id}`}</h3>
+                <h3>{displayName}</h3>
                 <span className={`badge ${online ? "badge-success" : ""}`}>
                     <span className={`status-dot ${online ? "status-dot--online" : "status-dot--offline"}`} aria-hidden="true"></span>
                     {online ? "Active" : "Idle"}
@@ -181,6 +188,11 @@ function MachineCard({ device, pieces }) {
 
             <p className="text-sm text-mono text-muted" style={{ marginTop: "calc(-1 * var(--space-1))" }}>
                 {device.enrollment_id}
+                {device.machine == null && (
+                    <span className="badge" style={{ marginLeft: "var(--space-2)", fontSize: "var(--fs-xs)" }}>
+                        UNPAIRED
+                    </span>
+                )}
             </p>
 
             {/* Today's rollup */}

@@ -153,6 +153,37 @@ p { margin: 0; }
     text-decoration: none;
 }
 
+.app-nav__links {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-left: var(--space-6);
+    flex-wrap: wrap;
+}
+.app-nav__link {
+    color: var(--text-secondary);
+    font-size: var(--fs-sm);
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sm);
+    transition: all var(--transition-speed);
+}
+.app-nav__link:hover {
+    color: var(--text-primary);
+    background-color: var(--bg-panel-hover);
+    text-decoration: none;
+}
+.app-nav__link--active {
+    color: var(--accent-primary);
+    background-color: var(--accent-soft);
+}
+.app-nav__link--active:hover {
+    color: var(--accent-primary);
+    background-color: var(--accent-soft);
+}
+
 .app-nav__menu {
     display: flex;
     align-items: center;
@@ -663,6 +694,106 @@ form h3 {
     border: 1px dashed var(--accent-primary);
     margin: var(--space-3) 0;
     text-align: center;
+}
+
+
+/* ----- 10y. Dashboard: lines-at-a-glance row + throughput chart -------- */
+.lines-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: var(--space-4);
+}
+.line-tile {
+    display: block;
+    padding: var(--space-4);
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-md);
+    color: inherit;
+    text-decoration: none;
+    transition: all var(--transition-speed);
+}
+.line-tile:hover {
+    border-color: var(--accent-primary);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-lg);
+    text-decoration: none;
+    color: inherit;
+}
+.line-tile__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+}
+.line-tile__head h3 {
+    font-size: var(--fs-lg);
+    margin: 0;
+    color: var(--text-primary);
+}
+.line-tile__stats {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: var(--space-2);
+}
+.line-tile__stats .stat__value {
+    font-size: var(--fs-lg);
+    color: var(--text-primary);
+}
+.line-tile__stats .stat__label {
+    font-size: 10px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.throughput-chart {
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    padding: var(--space-4);
+    box-shadow: var(--shadow-md);
+}
+
+
+/* ----- 10x. Production line — horizontal station strip ---------------- */
+.stations-strip {
+    display: flex;
+    gap: var(--space-4);
+    overflow-x: auto;
+    padding-bottom: var(--space-3);
+    /* fake arrow between stations using a repeating gradient — subtle */
+}
+.station-card {
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-left: 3px solid var(--accent-primary);
+    border-radius: var(--radius-md);
+    padding: var(--space-4) var(--space-5);
+    box-shadow: var(--shadow-md);
+    min-width: 240px;
+    flex: 0 0 240px;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    transition: transform var(--transition-speed);
+}
+.station-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-lg);
+}
+.station-card--bottleneck {
+    border-left-color: var(--warning-color);
+    box-shadow: 0 0 0 1px rgba(255, 179, 0, 0.35), var(--shadow-md);
+}
+.station-card__index {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 1px;
 }
 
 

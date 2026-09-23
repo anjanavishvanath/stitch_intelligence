@@ -101,12 +101,18 @@ static void lvgl_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         uint16_t x = 0, y = 0;
         if (tsc2007_read(TSC2007_CMD_MEASURE_X, &x) == ESP_OK &&
             tsc2007_read(TSC2007_CMD_MEASURE_Y, &y) == ESP_OK) {
+
+            /* CALIBRATION LOG — tap each of the 4 screen corners and note the
+             * raw x/y pairs. Update TOUCH_MIN/MAX_X/Y constants to match.
+             * Comment this out once calibration is dialled in.            */
+            ESP_LOGI(TAG, "raw touch: x=%u  y=%u", x, y);
+
             if (x < TOUCH_MIN_X) x = TOUCH_MIN_X;
             if (x > TOUCH_MAX_X) x = TOUCH_MAX_X;
             if (y < TOUCH_MIN_Y) y = TOUCH_MIN_Y;
             if (y > TOUCH_MAX_Y) y = TOUCH_MAX_Y;
             data->point.x = ((x - TOUCH_MIN_X) * LCD_H_RES) / (TOUCH_MAX_X - TOUCH_MIN_X);
-            data->point.y = ((y - TOUCH_MIN_Y) * LCD_V_RES) / (TOUCH_MAX_Y - TOUCH_MIN_Y);
+            data->point.y = ((TOUCH_MAX_Y - y) * LCD_V_RES) / (TOUCH_MAX_Y - TOUCH_MIN_Y);
             data->state = LV_INDEV_STATE_PRESSED;
             return;
         }
@@ -373,7 +379,7 @@ void lcd_ui_start(i2c_master_bus_handle_t i2c_bus)
     esp_lcd_panel_dev_config_t panel_cfg = {
         .reset_gpio_num = LCD_RESET_GPIO,
         .rgb_ele_order  = LCD_RGB_ELEMENT_ORDER_BGR,
-        .data_endian    = LCD_RGB_DATA_ENDIAN_BIG,
+        .data_endian    = LCD_RGB_DATA_ENDIAN_LITTLE,
         .bits_per_pixel = 16,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io, &panel_cfg, &panel));

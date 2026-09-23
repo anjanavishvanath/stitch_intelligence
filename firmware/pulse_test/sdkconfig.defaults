@@ -1,0 +1,5 @@
+# Minimal defaults for the pulse-count isolation test.
+# Bigger main stack in case we ever need it; targets ESP32-S3.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"

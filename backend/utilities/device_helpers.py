@@ -12,6 +12,22 @@ from .db_helpers import (
     get_device_in_org,
     get_pieces_for_device,
     get_org_summary,
+    get_org_hourly_throughput,
+    create_machine,
+    get_machines_for_org,
+    get_machine_for_org,
+    update_machine,
+    delete_machine,
+    pair_device_to_machine,
+    unpair_device_from_machine,
+    create_line,
+    get_lines_for_org,
+    get_line_for_org,
+    update_line,
+    delete_line,
+    add_station_to_line,
+    remove_station,
+    move_station,
 )
 from .broker_admin import register_device_client, BrokerAdminError
 
@@ -156,3 +172,186 @@ def get_summary():
     except Exception as e:
         print(f"Error building summary for user {user_id}: {e}")
         return jsonify({"msg": "Internal server error"}), 500
+
+
+def get_hourly_throughput():
+    """Today's pieces per hour, for the dashboard chart."""
+    user_id = int(get_jwt_identity())
+    try:
+        return jsonify({"hourly": get_org_hourly_throughput(user_id)}), 200
+    except Exception as e:
+        print(f"Error building hourly throughput for user {user_id}: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+
+
+# ============================================================
+# Machines — org-scoped CRUD + pair/unpair
+# ============================================================
+def list_machines():
+    """List all machines in the requester's organization, with pairing + rollups."""
+    user_id = int(get_jwt_identity())
+    try:
+        return jsonify({"machines": get_machines_for_org(user_id)}), 200
+    except Exception as e:
+        print(f"Error listing machines for user {user_id}: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+
+
+def create_machine_route():
+    """Create a new machine owned by the requester (scoped to their org)."""
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"msg": "name is required"}), 400
+    try:
+        machine = create_machine(
+            user_id=user_id,
+            name=name,
+            model=(data.get("model") or None),
+            serial_number=(data.get("serial_number") or None),
+            description=(data.get("description") or None),
+            max_rpm=int(data.get("max_rpm") or 0),
+        )
+        if machine is None:
+            return jsonify({"msg": "user has no organization"}), 400
+        return jsonify(machine), 201
+    except Exception as e:
+        print(f"Error creating machine for user {user_id}: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+
+
+def get_machine_route(machine_id: int):
+    """Fetch a single machine, org-scoped."""
+    user_id = int(get_jwt_identity())
+    machine = get_machine_for_org(machine_id, user_id)
+    if machine is None:
+        return jsonify({"msg": "Machine not found"}), 404
+    return jsonify(machine), 200
+
+
+def update_machine_route(machine_id: int):
+    """PATCH a machine (name/model/serial/description/max_rpm), org-scoped."""
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+    if not update_machine(machine_id, user_id, data):
+        return jsonify({"msg": "Machine not found or no updatable fields"}), 404
+    return jsonify(get_machine_for_org(machine_id, user_id)), 200
+
+
+def delete_machine_route(machine_id: int):
+    """Delete a machine. Any paired device is unpaired (FK ON DELETE SET NULL)."""
+    user_id = int(get_jwt_identity())
+    if not delete_machine(machine_id, user_id):
+        return jsonify({"msg": "Machine not found"}), 404
+    return jsonify({"msg": "deleted"}), 200
+
+
+def pair_device_route(machine_id: int):
+    """Pair a device with this machine. Body: {"device_id": N}."""
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+    device_id = data.get("device_id")
+    if device_id is None:
+        return jsonify({"msg": "device_id is required"}), 400
+    try:
+        ok, msg = pair_device_to_machine(machine_id, int(device_id), user_id)
+    except Exception as e:
+        print(f"pair failed: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+    if not ok:
+        return jsonify({"msg": msg}), 404
+    return jsonify({"msg": msg}), 200
+
+
+def unpair_device_route(machine_id: int):
+    """Unpair whichever device is currently attached to this machine."""
+    user_id = int(get_jwt_identity())
+    if not unpair_device_from_machine(machine_id, user_id):
+        return jsonify({"msg": "No device paired or machine not found"}), 404
+    return jsonify({"msg": "unpaired"}), 200
+
+
+# ============================================================
+# Lines — org-scoped CRUD + station manipulation
+# ============================================================
+
+def list_lines():
+    user_id = int(get_jwt_identity())
+    try:
+        return jsonify({"lines": get_lines_for_org(user_id)}), 200
+    except Exception as e:
+        print(f"Error listing lines: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+
+
+def create_line_route():
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"msg": "name is required"}), 400
+    try:
+        line = create_line(user_id, name, description=(data.get("description") or None))
+        if line is None:
+            return jsonify({"msg": "user has no organization"}), 400
+        return jsonify(line), 201
+    except Exception as e:
+        print(f"Error creating line: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+
+
+def get_line_route(line_id: int):
+    user_id = int(get_jwt_identity())
+    line = get_line_for_org(line_id, user_id)
+    if line is None:
+        return jsonify({"msg": "Line not found"}), 404
+    return jsonify(line), 200
+
+
+def update_line_route(line_id: int):
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+    if not update_line(line_id, user_id, data):
+        return jsonify({"msg": "Line not found or no updatable fields"}), 404
+    return jsonify(get_line_for_org(line_id, user_id)), 200
+
+
+def delete_line_route(line_id: int):
+    user_id = int(get_jwt_identity())
+    if not delete_line(line_id, user_id):
+        return jsonify({"msg": "Line not found"}), 404
+    return jsonify({"msg": "deleted"}), 200
+
+
+def add_station_route(line_id: int):
+    """Body: {"machine_id": N}. Appends at the end of the line."""
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+    machine_id = data.get("machine_id")
+    if machine_id is None:
+        return jsonify({"msg": "machine_id is required"}), 400
+    try:
+        ok, msg = add_station_to_line(line_id, int(machine_id), user_id)
+    except Exception as e:
+        return jsonify({"msg": f"Internal server error: {e}"}), 500
+    if not ok:
+        return jsonify({"msg": msg}), 400
+    return jsonify(get_line_for_org(line_id, user_id)), 200
+
+
+def remove_station_route(line_id: int, station_id: int):
+    user_id = int(get_jwt_identity())
+    if not remove_station(line_id, station_id, user_id):
+        return jsonify({"msg": "Station not found"}), 404
+    return jsonify(get_line_for_org(line_id, user_id)), 200
+
+
+def move_station_route(line_id: int, station_id: int):
+    """Body: {"direction": "up" | "down"}. Swaps with the neighbouring station."""
+    user_id = int(get_jwt_identity())
+    data = request.get_json() or {}
+    direction = data.get("direction")
+    if not move_station(line_id, station_id, direction, user_id):
+        return jsonify({"msg": "Station not found or already at end"}), 400
+    return jsonify(get_line_for_org(line_id, user_id)), 200

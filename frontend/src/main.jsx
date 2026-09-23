@@ -6,6 +6,9 @@ import Signup from './pages/Signup';
 import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
 import SensorsPage from './pages/SensorsPage';
+import MachinesPage from './pages/MachinesPage';
+import LinesPage from './pages/LinesPage';
+import LineDetail from './pages/LineDetail';
 import ProtectedRoute from './components/ProtectedRoute';
 
 createRoot(document.getElementById('root')).render(
@@ -18,6 +21,9 @@ createRoot(document.getElementById('root')).render(
           <Route path='/login' element={<Login />} />
           <Route element={<ProtectedRoute />}>
             <Route path='/dashboard' element={<Dashboard />} />
+            <Route path='/machines' element={<MachinesPage />} />
+            <Route path='/lines' element={<LinesPage />} />
+            <Route path='/lines/:id' element={<LineDetail />} />
             <Route path='/sensor_registry' element={<SensorsPage />} />
           </Route>
         </Route>

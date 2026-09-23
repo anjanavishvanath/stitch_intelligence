@@ -31,7 +31,7 @@ PIECES_TOPIC_RE = re.compile(r"^stitch/device/([^/]+)/pieces$")
 
 INSERT_PIECE_SQL = text("""
     INSERT INTO pieces (
-        device_mac, piece_seq,
+        device_mac, machine_id, line_id, piece_seq,
         piece_started_at_ms, piece_completed_at_ms,
         idle_before_ms, total_cycle_time_ms,
         total_stitching_ms, total_adjustment_ms,
@@ -39,7 +39,18 @@ INSERT_PIECE_SQL = text("""
         adjustment_count, trim_and_wipe_time_ms,
         status, segments
     ) VALUES (
-        :device_mac, :piece_seq,
+        :device_mac,
+        -- Snapshot the current machine pairing at ingest time. Historical rows
+        -- stay attributed to whatever machine the device was on when the piece
+        -- was produced, even if the device is later re-paired.
+        (SELECT machine_id FROM devices WHERE device_mac = :device_mac),
+        -- Snapshot the line via device → machine → line_stations. NULL if the
+        -- device is unpaired or the machine isn't on any line.
+        (SELECT ls.line_id
+           FROM devices d
+           JOIN line_stations ls ON ls.machine_id = d.machine_id
+          WHERE d.device_mac = :device_mac),
+        :piece_seq,
         :piece_started_at_ms, :piece_completed_at_ms,
         :idle_before_ms, :total_cycle_time_ms,
         :total_stitching_ms, :total_adjustment_ms,
