@@ -34,7 +34,9 @@ api.interceptors.response.use(
     async err => {
         const originalRequest = err.config;
         //check if request is 401 (unauthenticated) and ensures the request is not already a retry (to avoid infinite loop)
-        if(err.response && err.response.status === 401 && !originalRequest._retry) {
+        // /auth/* calls (login, accept-invite) report their own 401s; never try to refresh for them.
+        const isAuthCall = (originalRequest.url || '').startsWith('/auth/');
+        if(err.response && err.response.status === 401 && !originalRequest._retry && !isAuthCall) {
             originalRequest._retry = true;
             // token refresh is already in progress, queue the request
             if(isRefreshing) {
@@ -56,12 +58,18 @@ api.interceptors.response.use(
                 });
                 const newAccessToken = response.data.access;
                 tokenService.setTokens({ accessToken: newAccessToken });
+                window.dispatchEvent(new Event('auth:refreshed'));
                 // retry all failed request with new token
                 processQueue(null, newAccessToken);
                 originalRequest.headers.Authorization = 'Bearer ' + newAccessToken;
                 return api(originalRequest); //retry original request with new token
             } catch (refreshError) {
                 processQueue(refreshError, null); // reject all queued requests
+                // Refresh token expired, revoked or the account was deactivated: start over.
+                tokenService.clearTokens();
+                if (!window.location.pathname.startsWith('/login')) {
+                    window.location.assign('/login');
+                }
                 return Promise.reject(refreshError);
             } finally {
                 isRefreshing = false;
@@ -71,4 +79,4 @@ api.interceptors.response.use(
     }
 );
 
-export default api;
+export default api;

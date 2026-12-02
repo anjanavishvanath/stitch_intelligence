@@ -1,78 +1,80 @@
-import { createContext, useState, useEffect, useContext } from 'react';
-import api from '../api';
+import { createContext, useState, useEffect, useContext, useCallback } from 'react';
+import axios from 'axios';
+import api, { API_BASE_URL } from '../api';
 import tokenService from '../utilities/tokenHelpers';
 
 export const AuthContext = createContext(null);
 
-export const AuthProvider = ({ children }) => {
-    const [user, setUser] = useState(null);
-    const [loading, setLoading] = useState(true);
+// Decode the JWT payload for display/routing only. The server re-checks every claim;
+// nothing here is a security boundary.
+function parseJwt(token) {
+    try {
+        const b64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+        return JSON.parse(atob(b64));
+    } catch {
+        return null;
+    }
+}
 
-    // helper to decode JWT payload safely
-    const parseJwt = (token) => {
-        try {
-            //token =header.payload.signature. get payload part
-            const payload = token.split('.')[1];
-            return JSON.parse(atob(payload));
-        } catch (error) {
-            console.error('Error parsing JWT:', error); //remove later
-            return null;
-        }
+function userFromToken(token) {
+    const p = token ? parseJwt(token) : null;
+    if (!p || !p.sub) return null;
+    return {
+        id: parseInt(p.sub, 10),
+        email: p.email,
+        username: p.username,
+        role: p.role,                       // admin | supervisor | viewer
+        orgId: p.org_id,                    // null for platform admins
+        orgName: p.org_name,
+        isPlatformAdmin: !!p.is_platform_admin,
     };
+}
+
+export const AuthProvider = ({ children }) => {
+    // Tokens are in localStorage, so the initial user can be read synchronously.
+    const [user, setUser] = useState(() => userFromToken(tokenService.getAccessToken()));
+    const loading = false;
 
     useEffect(() => {
-        const accessToken = tokenService.getAccessToken();
-        if (accessToken) {
-            const payload = parseJwt(accessToken);
-            console.log('Decoded JWT payload:', payload); //remove later
-            if (payload && payload.sub) {
-                setUser({
-                    id: parseInt(payload.sub), // check if correct
-                    email: payload.email,
-                    username: payload.username,
-                    role: payload.role,
-                    organization: payload.organization
-                });
-            }
-        }
-        setLoading(false);
+        // api.js fires this after a silent refresh so role/org changes show up.
+        const onRefreshed = () => setUser(userFromToken(tokenService.getAccessToken()));
+        window.addEventListener('auth:refreshed', onRefreshed);
+        return () => window.removeEventListener('auth:refreshed', onRefreshed);
     }, []);
-
-    // Signup, login, logout functions
-    const signup = async (username, email, password, role, organization) => {
-        await api.post('/auth/signup', { username, email, password, role, organization });
-    };
 
     const login = async (email, password) => {
         const res = await api.post('/auth/login', { email, password });
         tokenService.setTokens({
             accessToken: res.data.access,
-            refreshToken: res.data.refresh
+            refreshToken: res.data.refresh,
         });
-        const payload = parseJwt(res.data.access);
-        setUser({
-            id: parseInt(payload.sub),
-            email: payload.email,
-            username: payload.username,
-            role: payload.role,
-            organization: payload.organization
-        });
-        return res.data;
+        const u = userFromToken(res.data.access);
+        setUser(u);
+        return u;
     };
 
-    const logout = () => {
+    // Revoke the refresh token server-side, then forget both tokens locally.
+    const logout = useCallback(async () => {
+        const refreshToken = tokenService.getRefreshToken();
         tokenService.clearTokens();
         setUser(null);
-    };
+        if (refreshToken) {
+            try {
+                await axios.post('/api/auth/logout', {}, {
+                    baseURL: API_BASE_URL,
+                    headers: { Authorization: `Bearer ${refreshToken}` },
+                });
+            } catch {
+                // Already expired/revoked or network down: local tokens are gone either way.
+            }
+        }
+    }, []);
 
     return (
-        <AuthContext.Provider value={{ user, loading, signup, login, logout }}>
+        <AuthContext.Provider value={{ user, loading, login, logout }}>
             {children}
         </AuthContext.Provider>
-    )
-}
+    );
+};
 
-// custom hook for easy access to auth context
-export const useAuth = () => {
-    return useContext(AuthContext);
-}
+export const useAuth = () => useContext(AuthContext);

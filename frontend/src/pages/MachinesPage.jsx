@@ -1,10 +1,13 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import api from "../api";
+import { useAuth } from "../utilities/AuthProvider";
+import { canEdit } from "../utilities/roles";
 
 const REFRESH_MS = 5000;
 
 export default function MachinesPage() {
+    const editable = canEdit(useAuth().user);
     const [machines, setMachines]         = useState([]);
     const [devices, setDevices]           = useState([]);   // for the pair picker
     const [loading, setLoading]           = useState(true);
@@ -47,13 +50,15 @@ export default function MachinesPage() {
                     <Link to="/dashboard" className="btn btn-ghost btn-sm">← Dashboard</Link>
                     <Link to="/lines"     className="btn btn-ghost btn-sm">Lines</Link>
                     <Link to="/sensor_registry" className="btn btn-ghost btn-sm">Sensors</Link>
-                    <button
-                        type="button"
-                        className={showForm ? "btn btn-secondary" : "btn btn-primary"}
-                        onClick={() => setShowForm(prev => !prev)}
-                    >
-                        {showForm ? "Cancel" : "+ New Machine"}
-                    </button>
+                    {editable && (
+                        <button
+                            type="button"
+                            className={showForm ? "btn btn-secondary" : "btn btn-primary"}
+                            onClick={() => setShowForm(prev => !prev)}
+                        >
+                            {showForm ? "Cancel" : "+ New Machine"}
+                        </button>
+                    )}
                 </div>
             </header>
 
@@ -108,6 +113,7 @@ export default function MachinesPage() {
  * Per-machine card
  * ============================================================ */
 function MachineCard({ machine, allDevices, expanded, onToggleExpand, onChanged }) {
+    const { user } = useAuth();
     const roll   = machine.rollup ?? {};
     const latest = machine.latest_piece;
     const online = isFresh(roll.last_piece_at);
@@ -161,15 +167,17 @@ function MachineCard({ machine, allDevices, expanded, onToggleExpand, onChanged 
             )}
 
             {/* Action row */}
-            <div className="card-actions" style={{ marginTop: "var(--space-4)" }}>
-                <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={onToggleExpand}
-                >
-                    {expanded ? "Close" : "Manage"}
-                </button>
-            </div>
+            {canEdit(user) && (
+                <div className="card-actions" style={{ marginTop: "var(--space-4)" }}>
+                    <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={onToggleExpand}
+                    >
+                        {expanded ? "Close" : "Manage"}
+                    </button>
+                </div>
+            )}
 
             {expanded && (
                 <ManagePanel

@@ -7,15 +7,21 @@
  *      - No  → POST hardcoded SLPT + MAC to /api/devices/activate,
  *              save mqtt_pass, restart. Next boot takes the "yes" path.
  *      - Yes → init MQTT with (username=MAC, password=nvs.mqtt_pass).
- *   3. Set up GPIO ISRs, run the segmentation state machine, and publish
- *      each completed piece as JSON on `stitch/device/<MAC>/pieces`.
+ *   3. Arm the PCNT peripheral for the stitch pulse, set up ISRs for the
+ *      foot/trim/wiper buttons, run the segmentation state machine, and
+ *      publish each completed piece as JSON on `stitch/device/<MAC>/pieces`.
+ *
+ * Stitch counting uses the ESP32-S3 PCNT peripheral with its built-in
+ * nanosecond glitch filter — no ISR, no software debounce, no NEGEDGE-
+ * fires-on-rising-edge quirk. The main loop polls the PCNT counter every
+ * PCNT_POLL_INTERVAL_MS and hands the delta to the state machine.
  *
  * To force re-activation (wipe our NVS namespace on boot), set
  * DEBUG_FORCE_REACTIVATION to 1, flash once, flip back to 0.
  *
  * Dependencies (main/CMakeLists.txt REQUIRES):
- *   esp_driver_gpio esp_timer cjson esp_wifi nvs_flash esp_netif esp_event
- *   esp_http_client esp-tls mqtt
+ *   esp_driver_gpio esp_driver_pcnt esp_timer cjson esp_wifi nvs_flash
+ *   esp_netif esp_event esp_http_client esp-tls mqtt
  */
 
 #include <stdio.h>
@@ -30,7 +36,7 @@
 #include "freertos/event_groups.h"
 
 #include "driver/gpio.h"
-#include "driver/gpio_filter.h"   /* ESP32-S3 hardware GPIO glitch filter */
+#include "driver/pulse_cnt.h"     /* ESP32-S3 PCNT peripheral for stitch counting */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
@@ -74,11 +80,22 @@
  * 2. Segmentation tunables
  * ============================================================ */
 #define DEBOUNCE_US               20000   /* 20 ms — foot/trim/wiper buttons */
-#define STITCH_DEBOUNCE_US        2500    /* 2.5 ms — stitch pulses; max ~400 stitch/s well above 5000 SPM */
 #define STITCH_IDLE_MS_TO_ADJUST  300     /* no stitch pulse this long → adjust */
 #define PIECE_ABANDON_MS          60000   /* adjust this long → emit ABANDONED */
 #define MAX_SEGMENTS              32
 #define EVENT_QUEUE_LEN           128
+
+/* PCNT tunables for the stitch pulse.
+ *   GLITCH_NS: any pulse shorter than this is dropped in hardware.
+ *              1 µs kills EMI/ringing but keeps every real stitch (a stitch
+ *              at 6500 RPM is ~9.2 ms wide).
+ *   HIGH_LIMIT: hardware counter range. INT16_MAX gives ~5 min at max RPM
+ *              before wrap, and we poll every 50 ms so wrap-around never
+ *              happens in practice; the wrap fixup is defensive. */
+#define PCNT_STITCH_GLITCH_NS     1000
+#define PCNT_STITCH_HIGH_LIMIT    32767
+#define PCNT_STITCH_LOW_LIMIT     -1
+#define PCNT_POLL_INTERVAL_MS     50      /* main-loop poll cadence */
 
 
 /* ============================================================
@@ -136,6 +153,11 @@ static EventGroupHandle_t   mqtt_event_group;
 
 static int                       s_wifi_retry_num = 0;
 static esp_mqtt_client_handle_t  mqtt_client      = NULL;
+
+/* PCNT handle + last-read snapshot. Populated by pcnt_stitch_init(),
+ * consumed by the main loop's poll block. */
+static pcnt_unit_handle_t   stitch_pcnt      = NULL;
+static int                  last_pcnt_count  = 0;
 
 
 /* ============================================================
@@ -475,38 +497,8 @@ static inline uint32_t millis(void)
 
 
 /* ============================================================
- * 12. ISRs
+ * 12. ISRs (buttons only — stitches are counted by PCNT below)
  * ============================================================ */
-static void IRAM_ATTR stitch_pulse_isr_handler(void *arg)
-{
-    /* Single-wire pulse (no quadrature). Falling edge = 1 stitch.
-     *
-     * IDF quirk: on ESP32-S3 v6.0.x, GPIO_INTR_NEGEDGE combined with the
-     * hardware pin glitch filter can still deliver ISR calls on rising edges.
-     * Cheapest workaround: gate on the actual pin level. If we're being called
-     * and the pin is HIGH, this was the rising edge — reject.                 */
-    if (gpio_get_level(PIN_STITCH_PULSE) != 0) return;
-
-    static volatile int64_t last_edge_us = 0;
-    int64_t now_us   = esp_timer_get_time();
-    int64_t delta_us = now_us - last_edge_us;
-
-    if (delta_us < STITCH_DEBOUNCE_US) return;
-    last_edge_us = now_us;
-
-    /* Debug log — comment out once counts are stable. */
-    ESP_DRAM_LOGI("STITCH", "hit dt=%lldms", (long long)(delta_us / 1000));
-
-    gpio_event_t evt = {
-        .type  = EVT_STITCH,
-        .value = 0,
-        .t_ms  = (uint32_t)(now_us / 1000),
-    };
-    BaseType_t woken = pdFALSE;
-    xQueueSendFromISR(event_queue, &evt, &woken);
-    portYIELD_FROM_ISR(woken);
-}
-
 static void IRAM_ATTR button_isr_handler(void *arg)
 {
     button_ctx_t *btn = (button_ctx_t *) arg;
@@ -651,7 +643,39 @@ static void emit_piece(uint32_t complete_ms, bool completed)
 
 
 /* ============================================================
- * 16. State-machine step
+ * 16. Stitch batch (called by PCNT poll block in main loop)
+ * ============================================================ */
+static void handle_stitch_batch(uint32_t delta, uint32_t t)
+{
+    if (delta == 0) return;
+    last_activity_ms = t;
+
+    if (state == ST_IDLE) {
+        state              = ST_SEWING;
+        piece_start_ms     = t;
+        seg_count          = 0;
+        total_stitch_count = 0;
+        open_segment(SEG_STITCH, t);
+        state_set_device(DEV_ST_SEWING);
+        ESP_LOGI(TAG, "piece #%lu started", (unsigned long)(piece_seq + 1));
+    } else if (state == ST_ADJUSTING) {
+        close_current_segment(t);
+        state = ST_SEWING;
+        open_segment(SEG_STITCH, t);
+        state_set_device(DEV_ST_SEWING);
+    }
+
+    if (state == ST_SEWING && seg_count > 0) {
+        segments[seg_count - 1].stitch_count += delta;
+        segments[seg_count - 1].end_ms       = t;
+        total_stitch_count                  += delta;
+        last_stitch_ms                       = t;
+        state_set_current_stitches(total_stitch_count);
+    }
+}
+
+/* ============================================================
+ * 16b. State-machine step (button events only)
  * ============================================================ */
 static void handle_event(const gpio_event_t *e)
 {
@@ -660,27 +684,7 @@ static void handle_event(const gpio_event_t *e)
 
     switch (e->type) {
     case EVT_STITCH:
-        if (state == ST_IDLE) {
-            state              = ST_SEWING;
-            piece_start_ms     = t;
-            seg_count          = 0;
-            total_stitch_count = 0;
-            open_segment(SEG_STITCH, t);
-            state_set_device(DEV_ST_SEWING);
-            ESP_LOGI(TAG, "piece #%lu started", (unsigned long)(piece_seq + 1));
-        } else if (state == ST_ADJUSTING) {
-            close_current_segment(t);
-            state = ST_SEWING;
-            open_segment(SEG_STITCH, t);
-            state_set_device(DEV_ST_SEWING);
-        }
-        if (state == ST_SEWING && seg_count > 0) {
-            segments[seg_count - 1].stitch_count++;
-            segments[seg_count - 1].end_ms = t;
-            total_stitch_count++;
-            last_stitch_ms = t;
-            state_set_current_stitches(total_stitch_count);
-        }
+        /* Stitches no longer come through the event queue; PCNT + poll. */
         break;
 
     case EVT_FOOT:
@@ -730,37 +734,54 @@ static void check_timeouts(uint32_t now)
 
 
 /* ============================================================
- * 18. GPIO setup
+ * 18a. PCNT setup for the stitch pulse
+ * ============================================================
+ * The PCNT peripheral increments a hardware register on every accepted
+ * falling edge, with a built-in nanosecond glitch filter. No ISR, no
+ * software debounce, no NEGEDGE-fires-on-rising-edge quirk. We just
+ * poll pcnt_unit_get_count() from the main loop and compute the delta
+ * since the previous read. */
+static void pcnt_stitch_init(void)
+{
+    pcnt_unit_config_t unit_cfg = {
+        .low_limit  = PCNT_STITCH_LOW_LIMIT,
+        .high_limit = PCNT_STITCH_HIGH_LIMIT,
+    };
+    ESP_ERROR_CHECK(pcnt_new_unit(&unit_cfg, &stitch_pcnt));
+
+    pcnt_glitch_filter_config_t filter_cfg = {
+        .max_glitch_ns = PCNT_STITCH_GLITCH_NS,
+    };
+    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(stitch_pcnt, &filter_cfg));
+
+    pcnt_chan_config_t chan_cfg = {
+        .edge_gpio_num  = PIN_STITCH_PULSE,
+        .level_gpio_num = -1,
+    };
+    pcnt_channel_handle_t chan = NULL;
+    ESP_ERROR_CHECK(pcnt_new_channel(stitch_pcnt, &chan_cfg, &chan));
+
+    /* (pos_edge_action, neg_edge_action). Count on falling edge only. */
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(
+        chan,
+        PCNT_CHANNEL_EDGE_ACTION_HOLD,       /* rising  → ignore  */
+        PCNT_CHANNEL_EDGE_ACTION_INCREASE)); /* falling → +1      */
+
+    ESP_ERROR_CHECK(pcnt_unit_enable(stitch_pcnt));
+    ESP_ERROR_CHECK(pcnt_unit_clear_count(stitch_pcnt));
+    ESP_ERROR_CHECK(pcnt_unit_start(stitch_pcnt));
+
+    last_pcnt_count = 0;
+    ESP_LOGI(TAG, "PCNT stitch counter armed on GPIO %d (glitch_ns=%d, high_limit=%d)",
+             PIN_STITCH_PULSE, PCNT_STITCH_GLITCH_NS, PCNT_STITCH_HIGH_LIMIT);
+}
+
+/* ============================================================
+ * 18b. GPIO setup for foot / trim / wiper (ISR-driven)
  * ============================================================ */
 static void gpio_setup(void)
 {
-    /* Stitch pulse: single-line signal, one falling edge per stitch. */
-    gpio_config_t stitch_conf = {
-        .intr_type    = GPIO_INTR_NEGEDGE,
-        .pin_bit_mask = (1ULL << PIN_STITCH_PULSE),
-        .mode         = GPIO_MODE_INPUT,
-        .pull_up_en   = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-    };
-    gpio_config(&stitch_conf);
-
-    /* Hardware glitch filter — rejects pulses shorter than a few clock cycles
-     * (~20 ns) before the interrupt fires. Free protection against ultra-short
-     * noise spikes that even the 2.5 ms software debounce can't see because
-     * they're gone before the ISR entry timestamp is even taken. */
-    gpio_pin_glitch_filter_config_t filter_cfg = {
-        .clk_src  = GLITCH_FILTER_CLK_SRC_DEFAULT,
-        .gpio_num = PIN_STITCH_PULSE,
-    };
-    gpio_glitch_filter_handle_t filter_h = NULL;
-    if (gpio_new_pin_glitch_filter(&filter_cfg, &filter_h) == ESP_OK) {
-        gpio_glitch_filter_enable(filter_h);
-        ESP_LOGI(TAG, "hardware glitch filter enabled on GPIO %d", PIN_STITCH_PULSE);
-    } else {
-        ESP_LOGW(TAG, "gpio_new_pin_glitch_filter failed; running with software debounce only");
-    }
-
-    /* Foot / trim / wiper: ANYEDGE with per-button debounce in the ISR. */
+    /* Foot / trim / wiper: NEGEDGE with per-button debounce in the ISR. */
     uint64_t button_mask = (1ULL << PIN_FOOT) | (1ULL << PIN_TRIM) | (1ULL << PIN_WIPER);
     gpio_config_t btn_conf = {
         .intr_type    = GPIO_INTR_NEGEDGE,
@@ -772,10 +793,12 @@ static void gpio_setup(void)
     gpio_config(&btn_conf);
 
     gpio_install_isr_service(0);
-    gpio_isr_handler_add(PIN_STITCH_PULSE, stitch_pulse_isr_handler, NULL);
-    gpio_isr_handler_add(PIN_FOOT,         button_isr_handler,       &btn_foot);
-    gpio_isr_handler_add(PIN_TRIM,         button_isr_handler,       &btn_trim);
-    gpio_isr_handler_add(PIN_WIPER,        button_isr_handler,       &btn_wiper);
+    gpio_isr_handler_add(PIN_FOOT,  button_isr_handler, &btn_foot);
+    gpio_isr_handler_add(PIN_TRIM,  button_isr_handler, &btn_trim);
+    gpio_isr_handler_add(PIN_WIPER, button_isr_handler, &btn_wiper);
+
+    /* Stitch counting: dedicated PCNT peripheral, no ISR. */
+    pcnt_stitch_init();
 }
 
 
@@ -865,10 +888,20 @@ void app_main(void)
     state_set_device(DEV_ST_IDLE);
     ESP_LOGI(TAG, "segmentation ready. sew a piece.");
 
-    /* Main event loop */
+    /* Main event loop.
+     *
+     * On every wake we:
+     *   1. Drain any button events (foot/trim/wiper) from the ISR queue.
+     *   2. Read the PCNT counter and hand any delta to the segmentation
+     *      state machine as a stitch batch.
+     *   3. Check idle-adjust / abandon timeouts.
+     *
+     * xQueueReceive with timeout_period gives us ≤50 ms latency between
+     * a real stitch arriving in the PCNT register and it being counted
+     * in the current segment, which is well below STITCH_IDLE_MS_TO_ADJUST. */
     gpio_event_t evt;
     TickType_t   last_timeout_check = xTaskGetTickCount();
-    const TickType_t timeout_period = pdMS_TO_TICKS(50);
+    const TickType_t timeout_period = pdMS_TO_TICKS(PCNT_POLL_INTERVAL_MS);
 
     while (1) {
         if (xQueueReceive(event_queue, &evt, timeout_period) == pdTRUE) {
@@ -877,9 +910,24 @@ void app_main(void)
                 handle_event(&evt);
             }
         }
+
+        /* PCNT poll — every wake, cheap. */
+        uint32_t now_ms = millis();
+        int      cur    = 0;
+        pcnt_unit_get_count(stitch_pcnt, &cur);
+        int32_t delta = cur - last_pcnt_count;
+        if (delta < 0) {
+            /* Counter wrapped past HIGH_LIMIT back to 0. Fold in the range. */
+            delta += (PCNT_STITCH_HIGH_LIMIT + 1);
+        }
+        if (delta > 0) {
+            handle_stitch_batch((uint32_t)delta, now_ms);
+            last_pcnt_count = cur;
+        }
+
         TickType_t now_ticks = xTaskGetTickCount();
         if ((now_ticks - last_timeout_check) >= timeout_period) {
-            check_timeouts(millis());
+            check_timeouts(now_ms);
             last_timeout_check = now_ticks;
         }
     }

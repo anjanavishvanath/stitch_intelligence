@@ -1,10 +1,13 @@
 import { useState, useEffect, useRef } from "react";
 import { Link, useParams, useNavigate } from "react-router-dom";
 import api from "../api";
+import { useAuth } from "../utilities/AuthProvider";
+import { canEdit } from "../utilities/roles";
 
 const REFRESH_MS = 4000;
 
 export default function LineDetail() {
+    const editable = canEdit(useAuth().user);
     const { id }        = useParams();
     const navigate      = useNavigate();
     const [line, setLine]           = useState(null);
@@ -70,17 +73,21 @@ export default function LineDetail() {
                 </div>
                 <div className="page-actions">
                     <Link to="/lines" className="btn btn-ghost btn-sm">← Lines</Link>
-                    <button type="button" className="btn btn-danger btn-sm" onClick={deleteLine}>
-                        Delete line
-                    </button>
+                    {editable && (
+                        <button type="button" className="btn btn-danger btn-sm" onClick={deleteLine}>
+                            Delete line
+                        </button>
+                    )}
                 </div>
             </header>
 
-            <AddStation
-                availableMachines={availableMachines}
-                onAdded={refresh}
-                lineId={line.id}
-            />
+            {editable && (
+                <AddStation
+                    availableMachines={availableMachines}
+                    onAdded={refresh}
+                    lineId={line.id}
+                />
+            )}
 
             <section className="section">
                 <h2 className="section-title">Stations</h2>
@@ -100,6 +107,7 @@ export default function LineDetail() {
                                 isFirst={i === 0}
                                 isLast={i === line.stations.length - 1}
                                 onChanged={refresh}
+                                editable={editable}
                             />
                         ))}
                     </div>
@@ -120,7 +128,7 @@ export default function LineDetail() {
 /* ============================================================
  * One station card in the left→right strip
  * ============================================================ */
-function StationCard({ station, lineId, isFirst, isLast, onChanged }) {
+function StationCard({ station, lineId, isFirst, isLast, onChanged, editable }) {
     const roll   = station.rollup ?? {};
     const online = isFresh(roll.last_piece_at);
 
@@ -169,13 +177,13 @@ function StationCard({ station, lineId, isFirst, isLast, onChanged }) {
                 <Stat label="Avg idle"      value={fmtMs(roll.avg_idle_before_ms)} />
             </div>
 
-            <div className="card-actions" style={{ marginTop: "var(--space-3)" }}>
+            {editable && <div className="card-actions" style={{ marginTop: "var(--space-3)" }}>
                 <button className="btn btn-ghost btn-sm" onClick={() => move("up")}   disabled={isFirst}>↑</button>
                 <button className="btn btn-ghost btn-sm" onClick={() => move("down")} disabled={isLast}>↓</button>
                 <button className="btn btn-danger btn-sm" style={{ marginLeft: "auto" }} onClick={remove}>
                     Remove
                 </button>
-            </div>
+            </div>}
         </article>
     );
 }

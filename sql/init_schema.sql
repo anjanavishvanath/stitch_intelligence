@@ -1,79 +1,116 @@
+-- Stitch Intelligence schema (plain Postgres, Neon compatible).
+--
+-- Tenancy: every org-owned row carries an integer org_id FK to organizations.
+-- Organizations are created by a platform admin; users join only through invitations.
+-- See CLAUDE.md "Org scoping" for the rules.
+--
 -- NOTE: TimescaleDB extension removed for Neon compatibility.
--- When telemetry ingestion needs hypertables, migrate to Timescale Cloud
--- or self-hosted TimescaleDB and re-add: CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+
+
+-- ============================================================
+-- Organizations (tenants)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS organizations (
+    id          SERIAL PRIMARY KEY,
+    name        TEXT NOT NULL,
+    slug        TEXT NOT NULL UNIQUE,                 -- lowercase, url-safe; display/lookup only, never used for scoping
+    timezone    TEXT NOT NULL DEFAULT 'Asia/Colombo', -- IANA name; used for "today" / hourly bucketing
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 
 -- ============================================================
 -- Auth + accounts
 -- ============================================================
+-- org_id is NULL only for platform admins (is_platform_admin = TRUE), who sit outside every org.
 CREATE TABLE IF NOT EXISTS users (
-    id SERIAL PRIMARY KEY,
-    username TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    role TEXT NOT NULL,
-    organization TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id                SERIAL PRIMARY KEY,
+    username          TEXT NOT NULL,
+    email             TEXT NOT NULL UNIQUE,              -- stored lowercased
+    password_hash     TEXT NOT NULL,
+    org_id            INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+    role              TEXT NOT NULL CHECK (role IN ('admin', 'supervisor', 'viewer')),
+    is_platform_admin BOOLEAN NOT NULL DEFAULT FALSE,
+    active            BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (is_platform_admin OR org_id IS NOT NULL)
 );
+CREATE INDEX IF NOT EXISTS idx_users_org ON users (org_id);
 
 CREATE TABLE IF NOT EXISTS refresh_tokens (
-    id SERIAL PRIMARY KEY,
-    jti TEXT UNIQUE NOT NULL,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    revoked BOOLEAN NOT NULL DEFAULT FALSE,
+    id         SERIAL PRIMARY KEY,
+    jti        TEXT UNIQUE NOT NULL,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    revoked    BOOLEAN NOT NULL DEFAULT FALSE,
     expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Invitations: the only way into an org. The raw token is shown once (in the invite link);
+-- only its SHA-256 hex digest is stored, so a DB leak does not yield usable invites.
+CREATE TABLE IF NOT EXISTS invitations (
+    id          SERIAL PRIMARY KEY,
+    org_id      INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    email       TEXT NOT NULL,                          -- stored lowercased; must match at accept time
+    role        TEXT NOT NULL CHECK (role IN ('admin', 'supervisor', 'viewer')),
+    token_hash  TEXT NOT NULL UNIQUE,
+    invited_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    accepted_at TIMESTAMPTZ,
+    revoked_at  TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_invitations_org ON invitations (org_id, created_at DESC);
 
 
 -- ============================================================
 -- Device provisioning tokens (single-use, short-lived)
 -- ============================================================
-CREATE TABLE IF NOT EXISTS provisioning_tokens(
-    id SERIAL PRIMARY KEY,
-    slpt_value TEXT UNIQUE NOT NULL,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS provisioning_tokens (
+    id            SERIAL PRIMARY KEY,
+    slpt_value    TEXT UNIQUE NOT NULL,
+    org_id        INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     enrollment_id TEXT NOT NULL,        -- MAC address
-    expires_at TIMESTAMPTZ,
-    is_used BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    expires_at    TIMESTAMPTZ NOT NULL,
+    is_used       BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 
 -- ============================================================
 -- Machines — the physical sewing machines. Persistent identity.
--- Sensor devices are attached to (paired with) machines and can be swapped;
--- machine records outlive any single device.
 -- ============================================================
 CREATE TABLE IF NOT EXISTS machines (
     id            SERIAL PRIMARY KEY,
+    org_id        INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     name          TEXT NOT NULL,               -- e.g. "Station 3 Overlock"
     model         TEXT,                        -- e.g. "Juki DDL-8700"
-    serial_number TEXT,                        -- factory serial, optional
-    description   TEXT,                        -- notes
+    serial_number TEXT,
+    description   TEXT,
     max_rpm       INTEGER NOT NULL DEFAULT 0,
-    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    organization  TEXT NOT NULL,
+    created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_machines_org ON machines (organization);
+CREATE INDEX IF NOT EXISTS idx_machines_org ON machines (org_id);
 
 
 -- ============================================================
--- Devices — the ESP32 sensor hardware. Each optionally paired with one machine.
+-- Devices — the ESP32 sensor hardware. A MAC belongs to exactly one org.
 -- devices.machine_id is UNIQUE so a machine can have at most one active device.
+-- MQTT passwords are NOT stored here: the broker (dynsec) is the only holder.
 -- ============================================================
 CREATE TABLE IF NOT EXISTS devices (
     id             SERIAL PRIMARY KEY,
+    org_id         INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     device_mac     TEXT UNIQUE NOT NULL,
-    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     device_name    TEXT,
     os_version     TEXT,
-    mqtt_password  TEXT NOT NULL,
     machine_id     INTEGER UNIQUE REFERENCES machines(id) ON DELETE SET NULL,
+    created_by     INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_devices_machine ON devices (machine_id);
+CREATE INDEX IF NOT EXISTS idx_devices_org ON devices (org_id);
 
 
 -- ============================================================
@@ -81,19 +118,17 @@ CREATE INDEX IF NOT EXISTS idx_devices_machine ON devices (machine_id);
 -- ============================================================
 CREATE TABLE IF NOT EXISTS lines (
     id            SERIAL PRIMARY KEY,
+    org_id        INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     name          TEXT NOT NULL,
     description   TEXT,
-    organization  TEXT NOT NULL,
-    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_lines_org ON lines (organization);
+CREATE INDEX IF NOT EXISTS idx_lines_org ON lines (org_id);
 
--- ============================================================
--- Line stations — ordered slots on a line.
 -- UNIQUE(machine_id) → a machine can only sit on one line at a time.
 -- UNIQUE(line_id, station_index) → no two stations share the same index.
--- ============================================================
+-- Org is implied by the line; add_station checks line and machine share an org.
 CREATE TABLE IF NOT EXISTS line_stations (
     id            SERIAL PRIMARY KEY,
     line_id       INTEGER NOT NULL REFERENCES lines(id) ON DELETE CASCADE,
@@ -107,12 +142,12 @@ CREATE INDEX IF NOT EXISTS idx_line_stations_line ON line_stations (line_id, sta
 
 -- ============================================================
 -- Pieces — one row per completed (or abandoned) sewing cycle.
--- machine_id AND line_id are SNAPSHOTTED at ingest time so historical rows
--- stay attributed to the machine + line they were produced on, even if the
--- device gets re-paired or the machine moves lines later.
+-- org_id, machine_id and line_id are SNAPSHOTTED at ingest time from the device's
+-- current state. Pieces from a MAC with no devices row are dropped by the ingestor.
 -- ============================================================
 CREATE TABLE IF NOT EXISTS pieces (
     id                    BIGSERIAL PRIMARY KEY,
+    org_id                INTEGER   NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     device_mac            TEXT      NOT NULL,
     machine_id            INTEGER   REFERENCES machines(id) ON DELETE SET NULL,
     line_id               INTEGER   REFERENCES lines(id)    ON DELETE SET NULL,
@@ -131,6 +166,7 @@ CREATE TABLE IF NOT EXISTS pieces (
     segments              JSONB,
     received_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_pieces_org_recv     ON pieces (org_id,     received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_device_recv  ON pieces (device_mac, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_machine_recv ON pieces (machine_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_line_recv    ON pieces (line_id,    received_at DESC);

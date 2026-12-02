@@ -1,9 +1,11 @@
-"""MQTT subscriber that parses telemetry messages and persists them to Neon.
+"""MQTT subscriber that persists completed pieces to Postgres.
 
-Topic convention: stitch/device/<MAC>/telemetry
-Payload (wireframe-stage):    {"foot": 1, "stitch_count": 105, "trim": true}
+Topic: stitch/device/<MAC>/pieces   Payload: piece JSON (see CLAUDE.md).
 
-Tolerant to malformed payloads and unknown topics — logs a warning and moves on.
+Each piece is inserted via db_helpers.insert_piece, which snapshots org_id, machine_id and
+line_id from the device row at ingest time. Pieces from a MAC with no devices row are dropped.
+
+Tolerant to malformed payloads and unknown topics: logs a warning and moves on.
 A bad message must never crash the ingestor; live deployments depend on it.
 """
 
@@ -13,7 +15,8 @@ import re
 import time
 
 import paho.mqtt.client as mqtt
-from sqlalchemy import create_engine, text
+
+from utilities.db_helpers import insert_piece
 
 # --- MQTT config ---
 MQTT_BROKER = os.getenv("MQTT_BROKER", "mqtt_broker")
@@ -22,68 +25,15 @@ MQTT_TOPIC = os.getenv("MQTT_TOPIC", "stitch/#")
 MQTT_USER = os.getenv("MQTT_USER")
 MQTT_PASSWORD = os.getenv("MQTT_PASSWORD")
 
-# --- DB config ---
-DATABASE_URL = os.getenv("DATABASE_URL")
-engine = create_engine(DATABASE_URL, echo=False, future=True, pool_pre_ping=True) if DATABASE_URL else None
-
 # stitch/device/<MAC>/pieces — capture the MAC
 PIECES_TOPIC_RE = re.compile(r"^stitch/device/([^/]+)/pieces$")
 
-INSERT_PIECE_SQL = text("""
-    INSERT INTO pieces (
-        device_mac, machine_id, line_id, piece_seq,
-        piece_started_at_ms, piece_completed_at_ms,
-        idle_before_ms, total_cycle_time_ms,
-        total_stitching_ms, total_adjustment_ms,
-        total_stitches, avg_stitch_hz,
-        adjustment_count, trim_and_wipe_time_ms,
-        status, segments
-    ) VALUES (
-        :device_mac,
-        -- Snapshot the current machine pairing at ingest time. Historical rows
-        -- stay attributed to whatever machine the device was on when the piece
-        -- was produced, even if the device is later re-paired.
-        (SELECT machine_id FROM devices WHERE device_mac = :device_mac),
-        -- Snapshot the line via device → machine → line_stations. NULL if the
-        -- device is unpaired or the machine isn't on any line.
-        (SELECT ls.line_id
-           FROM devices d
-           JOIN line_stations ls ON ls.machine_id = d.machine_id
-          WHERE d.device_mac = :device_mac),
-        :piece_seq,
-        :piece_started_at_ms, :piece_completed_at_ms,
-        :idle_before_ms, :total_cycle_time_ms,
-        :total_stitching_ms, :total_adjustment_ms,
-        :total_stitches, :avg_stitch_hz,
-        :adjustment_count, :trim_and_wipe_time_ms,
-        :status, CAST(:segments AS JSONB)
-    )
-""")
-
 
 def persist_piece(device_mac: str, payload: dict) -> None:
-    """Insert one completed sewing piece. Segments go in as JSONB."""
-    if engine is None:
-        print("WARNING: DATABASE_URL not set; skipping persistence.", flush=True)
-        return
+    """Insert one piece. Never raises."""
     try:
-        with engine.begin() as conn:
-            conn.execute(INSERT_PIECE_SQL, {
-                "device_mac":            device_mac,
-                "piece_seq":             payload.get("piece_seq"),
-                "piece_started_at_ms":   payload.get("piece_started_at_ms"),
-                "piece_completed_at_ms": payload.get("piece_completed_at_ms"),
-                "idle_before_ms":        payload.get("idle_before_ms"),
-                "total_cycle_time_ms":   payload.get("total_cycle_time_ms"),
-                "total_stitching_ms":    payload.get("total_stitching_ms"),
-                "total_adjustment_ms":   payload.get("total_adjustment_ms"),
-                "total_stitches":        payload.get("total_stitches"),
-                "avg_stitch_hz":         payload.get("avg_stitch_hz"),
-                "adjustment_count":      payload.get("adjustment_count"),
-                "trim_and_wipe_time_ms": payload.get("trim_and_wipe_time_ms"),
-                "status":                payload.get("status"),
-                "segments":              json.dumps(payload.get("segments", [])),
-            })
+        if not insert_piece(device_mac.upper(), payload):
+            print(f"Dropped piece from unknown device {device_mac}", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"DB insert (piece) failed for {device_mac}: {e}", flush=True)
 

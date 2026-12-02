@@ -1,10 +1,13 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import api from "../api";
+import { useAuth } from "../utilities/AuthProvider";
+import { canEdit } from "../utilities/roles";
 
 const REFRESH_MS = 5000;
 
 export default function LinesPage() {
+    const editable = canEdit(useAuth().user);
     const [lines, setLines]     = useState([]);
     const [loading, setLoading] = useState(true);
     const [showForm, setShowForm] = useState(false);
@@ -40,13 +43,15 @@ export default function LinesPage() {
                 <div className="page-actions">
                     <Link to="/dashboard" className="btn btn-ghost btn-sm">← Dashboard</Link>
                     <Link to="/machines"  className="btn btn-ghost btn-sm">Machines</Link>
-                    <button
-                        type="button"
-                        className={showForm ? "btn btn-secondary" : "btn btn-primary"}
-                        onClick={() => setShowForm(prev => !prev)}
-                    >
-                        {showForm ? "Cancel" : "+ New Line"}
-                    </button>
+                    {editable && (
+                        <button
+                            type="button"
+                            className={showForm ? "btn btn-secondary" : "btn btn-primary"}
+                            onClick={() => setShowForm(prev => !prev)}
+                        >
+                            {showForm ? "Cancel" : "+ New Line"}
+                        </button>
+                    )}
                 </div>
             </header>
 

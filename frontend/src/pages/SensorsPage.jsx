@@ -2,11 +2,14 @@ import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import DeviceProvisioning from "../components/DeviceProvisioning";
 import api from "../api";
+import { useAuth } from "../utilities/AuthProvider";
+import { isOrgAdmin } from "../utilities/roles";
 
 const REFRESH_MS   = 3000;   // poll cadence — pieces are seconds apart, not ms
 const PIECE_LIMIT  = 15;     // how many recent pieces per waveform strip
 
 export default function SensorsPage() {
+    const { user } = useAuth();
     const [showForm, setShowForm] = useState(false);
     const [summary,  setSummary]  = useState(null);
     const [devices,  setDevices]  = useState([]);
@@ -56,13 +59,15 @@ export default function SensorsPage() {
                 <div className="page-actions">
                     <Link to="/dashboard" className="btn btn-ghost btn-sm">← Dashboard</Link>
                     <Link to="/machines"  className="btn btn-ghost btn-sm">Machines</Link>
-                    <button
-                        type="button"
-                        className={showForm ? "btn btn-secondary" : "btn btn-primary"}
-                        onClick={() => setShowForm(prev => !prev)}
-                    >
-                        {showForm ? "Cancel" : "+ Provision Device"}
-                    </button>
+                    {isOrgAdmin(user) && (
+                        <button
+                            type="button"
+                            className={showForm ? "btn btn-secondary" : "btn btn-primary"}
+                            onClick={() => setShowForm(prev => !prev)}
+                        >
+                            {showForm ? "Cancel" : "+ Provision Device"}
+                        </button>
+                    )}
                 </div>
             </header>
 

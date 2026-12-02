@@ -4,6 +4,7 @@ idf_component_register(
     REQUIRES
         # existing — network, activation, MQTT, segmentation
         esp_driver_gpio
+        esp_driver_pcnt   # PCNT peripheral for the stitch pulse
         esp_timer
         cjson
         esp_wifi

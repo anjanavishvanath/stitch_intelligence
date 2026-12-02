@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "../utilities/AuthProvider";
 
 
@@ -24,10 +24,11 @@ export default function Login() {
         e.preventDefault();
         setErr("");
         try {
-            await login(email.trim(), password);
-            nav(from, {replace: true}); // redirect to previous page or dashboard after login
+            const u = await login(email.trim(), password);
+            // Platform admins have no org pages; send them to Organizations.
+            nav(u?.isPlatformAdmin ? "/orgs" : from, {replace: true});
         } catch (error) {
-            setErr(e.response?.data?.msg || e.message || "Login failed");
+            setErr(error.response?.data?.msg || error.message || "Login failed");
         }
     }
 
@@ -66,8 +67,8 @@ export default function Login() {
                 </div>
                 {err && <div className="error-msg">{err}</div>}
                 <button type="submit" className="btn submit">Login</button>
-                <h3>Don't have an account? <Link to="/signup">Sign up</Link></h3>
+                <h3 className="text-sm text-muted">No account? Ask your organization admin for an invite link.</h3>
             </form>
         </div> 
     );
-}
+}

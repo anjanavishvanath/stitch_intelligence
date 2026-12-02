@@ -1,4 +1,5 @@
 # Project Scope Summary
+## frozen original proposal. Current progress is tracked in progress.md
 
 The objective is to improve the efficiency of production lines in garment industry (typically 10–15 machines) by identifying sewing patterns and bottlenecks in real-time. The system uses ESP32-S3 based nodes  integrated into Juki and Hoshin industrial machines to capture granular telemetry. Using TinyML, the system will distinguish between specific garment operations (signatures) to identify cycle time deviations and "micro-stops" that indicate efficiency losses.
 

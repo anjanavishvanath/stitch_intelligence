@@ -1,13 +1,14 @@
 import { Outlet, Link, NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from './utilities/AuthProvider';
+import { isOrgAdmin } from './utilities/roles';
 import './App.css';
 
 export default function App() {
   const { user, logout } = useAuth();
   const nav = useNavigate();
 
-  function onLogout() {
-    logout();
+  async function onLogout() {
+    await logout();
     nav('/login');
   }
 
@@ -15,13 +16,20 @@ export default function App() {
     <div className="app-shell">
       {user && (
         <nav className="app-nav">
-          <Link to="/dashboard" className="app-nav__brand">Stitch Intelligence</Link>
+          <Link to="/" className="app-nav__brand">Stitch Intelligence</Link>
 
           <div className="app-nav__links">
-            <NavLink to="/dashboard"       className={navClass}>Dashboard</NavLink>
-            <NavLink to="/lines"           className={navClass}>Lines</NavLink>
-            <NavLink to="/machines"        className={navClass}>Machines</NavLink>
-            <NavLink to="/sensor_registry" className={navClass}>Sensors</NavLink>
+            {user.isPlatformAdmin ? (
+              <NavLink to="/orgs" className={navClass}>Organizations</NavLink>
+            ) : (
+              <>
+                <NavLink to="/dashboard"       className={navClass}>Dashboard</NavLink>
+                <NavLink to="/lines"           className={navClass}>Lines</NavLink>
+                <NavLink to="/machines"        className={navClass}>Machines</NavLink>
+                <NavLink to="/sensor_registry" className={navClass}>Sensors</NavLink>
+                {isOrgAdmin(user) && <NavLink to="/team" className={navClass}>Team</NavLink>}
+              </>
+            )}
           </div>
 
           <div className="app-nav__menu">
@@ -29,7 +37,7 @@ export default function App() {
               <span className="status-dot status-dot--online" aria-hidden="true"></span>
               <strong>{user.username}</strong>
               <span className="text-faint">·</span>
-              <span>{user.organization}</span>
+              <span>{user.isPlatformAdmin ? 'Platform admin' : `${user.orgName ?? ''} · ${user.role}`}</span>
             </span>
             <button onClick={onLogout} className="btn btn-ghost btn-sm">
               Logout

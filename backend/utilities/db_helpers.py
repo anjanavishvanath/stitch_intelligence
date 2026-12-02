@@ -1,181 +1,373 @@
+"""All database access for the API and the ingestor.
+
+Tenancy rule: every function that touches org-owned data takes an `org_id` and filters on it.
+The org_id always comes from the caller's verified JWT (see auth_helpers.org_required) or,
+in the ingestor, from the device row - never from a request body.
+
+"Today" is the calendar day in the organization's timezone (organizations.timezone).
+Day filters are written as `received_at >= <day start>` so they can use the
+(…, received_at DESC) indexes; never cast the column (`received_at::date`).
+"""
+
+import json
 import os
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 
 DATABASE_URL = str(os.getenv("DATABASE_URL"))
 
 engine = create_engine(DATABASE_URL, echo=False, future=True, pool_pre_ping=True)
 
-# --- User Related DB Operations ---
-def insert_user(username, email, password_hash, role, organization):
-    with engine.connect() as conn:
-        stmt = text(
-            '''
-            INSERT INTO users (username, email, password_hash, role, organization)
-            VALUES (:username, :email, :password_hash, :role, :organization)
-            '''
-        )
-        conn.execute(stmt, {
-            "username": username,
-            "email": email,
-            "password_hash": password_hash,
-            "role": role,
-            "organization": organization
-        })
-        conn.commit()
+# Start of "today" in the org's local timezone, as a timestamptz. Uncorrelated scalar
+# subquery: Postgres evaluates it once per statement, so the predicate stays index-friendly.
+DAY_START_SQL = """(
+    SELECT date_trunc('day', now() AT TIME ZONE timezone) AT TIME ZONE timezone
+    FROM organizations WHERE id = :org_id
+)"""
 
-def get_user_by_email(email) -> dict | None:
-    with engine.connect() as conn:
-        result = conn.execute(text(
-            '''
-            SELECT id, username, email, password_hash, role, organization
-            FROM users
-            WHERE email = :email
-            '''
-        ), {"email": email}).fetchone()
-        if result:
-            return {
-                "id": result.id,
-                "username": result.username,
-                "email": result.email,
-                "password_hash": result.password_hash,
-                "role": result.role,
-                "organization": result.organization
-            }
+ORG_TZ_SQL = "(SELECT timezone FROM organizations WHERE id = :org_id)"
+
+ROLES = ("admin", "supervisor", "viewer")
+
+
+def _iso(ts):
+    return ts.isoformat() if ts else None
+
+
+def _f(v):
+    return float(v) if v is not None else None
+
+
+# ============================================================
+# Organizations
+# ============================================================
+def create_organization(name: str, slug: str, timezone: str) -> dict | None:
+    """Create an org. Returns None if the slug is taken."""
+    try:
+        with engine.begin() as conn:
+            row = conn.execute(text('''
+                INSERT INTO organizations (name, slug, timezone)
+                VALUES (:name, :slug, :timezone)
+                RETURNING id, name, slug, timezone, created_at
+            '''), {"name": name, "slug": slug, "timezone": timezone}).fetchone()
+    except IntegrityError:
         return None
+    return {"id": row.id, "name": row.name, "slug": row.slug,
+            "timezone": row.timezone, "created_at": _iso(row.created_at)}
 
-def get_user_by_id(user_id) -> dict | None:
+
+def is_valid_timezone(tz: str) -> bool:
+    """True if Postgres knows this IANA timezone name."""
     with engine.connect() as conn:
-        result = conn.execute(text(
-            '''
-            SELECT id, username, email, password_hash, role, organization
+        return conn.execute(text("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = :tz)"),
+                            {"tz": tz}).scalar()
+
+
+def get_organization(org_id: int) -> dict | None:
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT id, name, slug, timezone, created_at FROM organizations WHERE id = :id"
+        ), {"id": org_id}).fetchone()
+    if row is None:
+        return None
+    return {"id": row.id, "name": row.name, "slug": row.slug,
+            "timezone": row.timezone, "created_at": _iso(row.created_at)}
+
+
+def list_organizations() -> list:
+    """Platform-admin view: every org with user + device counts."""
+    with engine.connect() as conn:
+        rows = conn.execute(text('''
+            SELECT o.id, o.name, o.slug, o.timezone, o.created_at,
+                   (SELECT COUNT(*) FROM users   u WHERE u.org_id = o.id AND u.active) AS user_count,
+                   (SELECT COUNT(*) FROM devices d WHERE d.org_id = o.id)             AS device_count,
+                   (SELECT COUNT(*) FROM invitations i
+                     WHERE i.org_id = o.id AND i.accepted_at IS NULL
+                       AND i.revoked_at IS NULL AND i.expires_at > now())            AS pending_invites
+            FROM organizations o
+            ORDER BY o.created_at DESC
+        ''')).fetchall()
+    return [{
+        "id": r.id, "name": r.name, "slug": r.slug, "timezone": r.timezone,
+        "created_at": _iso(r.created_at),
+        "user_count": int(r.user_count), "device_count": int(r.device_count),
+        "pending_invites": int(r.pending_invites),
+    } for r in rows]
+
+
+# ============================================================
+# Users
+# ============================================================
+_USER_COLS = "id, username, email, password_hash, org_id, role, is_platform_admin, active"
+
+
+def _user_row(r) -> dict:
+    return {
+        "id": r.id, "username": r.username, "email": r.email,
+        "password_hash": r.password_hash, "org_id": r.org_id, "role": r.role,
+        "is_platform_admin": r.is_platform_admin, "active": r.active,
+    }
+
+
+def get_user_by_email(email: str) -> dict | None:
+    with engine.connect() as conn:
+        r = conn.execute(text(f"SELECT {_USER_COLS} FROM users WHERE email = :email"),
+                         {"email": email.strip().lower()}).fetchone()
+    return _user_row(r) if r else None
+
+
+def get_user_by_id(user_id: int) -> dict | None:
+    with engine.connect() as conn:
+        r = conn.execute(text(f"SELECT {_USER_COLS} FROM users WHERE id = :id"),
+                         {"id": user_id}).fetchone()
+    return _user_row(r) if r else None
+
+
+def insert_platform_admin(username: str, email: str, password_hash: str) -> int:
+    """Only called from scripts/create_platform_admin.py - never from an HTTP route."""
+    with engine.begin() as conn:
+        return conn.execute(text('''
+            INSERT INTO users (username, email, password_hash, org_id, role, is_platform_admin)
+            VALUES (:username, :email, :password_hash, NULL, 'admin', TRUE)
+            RETURNING id
+        '''), {"username": username, "email": email.strip().lower(),
+               "password_hash": password_hash}).scalar()
+
+
+def list_org_users(org_id: int) -> list:
+    with engine.connect() as conn:
+        rows = conn.execute(text('''
+            SELECT id, username, email, role, active, created_at
             FROM users
-            WHERE id = :user_id
-            '''
-        ), {"user_id": user_id}).fetchone()
-        if result:
-            return {
-                "id": result.id,
-                "username": result.username,
-                "email": result.email,
-                "password_hash": result.password_hash,
-                "role": result.role,
-                "organization": result.organization
-            }
-        return None    
+            WHERE org_id = :org_id
+            ORDER BY created_at ASC
+        '''), {"org_id": org_id}).fetchall()
+    return [{"id": r.id, "username": r.username, "email": r.email, "role": r.role,
+             "active": r.active, "created_at": _iso(r.created_at)} for r in rows]
 
-# --- Token Related Operations ---
-def insert_refresh_token(jti, user_id, expires_at):
+
+def update_org_user(org_id: int, user_id: int, role: str | None, active: bool | None) -> tuple[bool, str]:
+    """Change a user's role and/or active flag inside one org.
+
+    Refuses any change that would leave the org with no active admin. Deactivating a user
+    also revokes all their refresh tokens so they are logged out within one access-token lifetime.
+    """
+    with engine.begin() as conn:
+        # Lock the org's admin rows so two concurrent demotions can't both pass the check.
+        conn.execute(text("SELECT id FROM users WHERE org_id = :org_id AND role = 'admin' FOR UPDATE"),
+                     {"org_id": org_id})
+        target = conn.execute(text(
+            "SELECT id, role, active FROM users WHERE id = :uid AND org_id = :org_id"
+        ), {"uid": user_id, "org_id": org_id}).fetchone()
+        if target is None:
+            return False, "User not found"
+
+        new_role = role if role is not None else target.role
+        new_active = active if active is not None else target.active
+
+        if target.role == "admin" and target.active and (new_role != "admin" or not new_active):
+            remaining = conn.execute(text('''
+                SELECT COUNT(*) FROM users
+                WHERE org_id = :org_id AND role = 'admin' AND active AND id <> :uid
+            '''), {"org_id": org_id, "uid": user_id}).scalar()
+            if remaining == 0:
+                return False, "An organization needs at least one active admin"
+
+        conn.execute(text(
+            "UPDATE users SET role = :role, active = :active WHERE id = :uid AND org_id = :org_id"
+        ), {"role": new_role, "active": new_active, "uid": user_id, "org_id": org_id})
+        if not new_active:
+            conn.execute(text("UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = :uid"),
+                         {"uid": user_id})
+    return True, "updated"
+
+
+# ============================================================
+# Invitations
+# ============================================================
+def create_invitation(org_id: int, email: str, role: str, token_hash: str,
+                      invited_by: int | None, expires_at) -> dict:
+    with engine.begin() as conn:
+        r = conn.execute(text('''
+            INSERT INTO invitations (org_id, email, role, token_hash, invited_by, expires_at)
+            VALUES (:org_id, :email, :role, :token_hash, :invited_by, :expires_at)
+            RETURNING id, email, role, expires_at, created_at
+        '''), {"org_id": org_id, "email": email.strip().lower(), "role": role,
+               "token_hash": token_hash, "invited_by": invited_by,
+               "expires_at": expires_at}).fetchone()
+    return {"id": r.id, "email": r.email, "role": r.role,
+            "expires_at": _iso(r.expires_at), "created_at": _iso(r.created_at)}
+
+
+def list_invitations(org_id: int) -> list:
+    """Pending + recent invites for an org. Never returns token hashes."""
     with engine.connect() as conn:
-        stmt = text(
-            '''
+        rows = conn.execute(text('''
+            SELECT id, email, role, expires_at, accepted_at, revoked_at, created_at
+            FROM invitations
+            WHERE org_id = :org_id
+            ORDER BY created_at DESC
+            LIMIT 100
+        '''), {"org_id": org_id}).fetchall()
+    out = []
+    for r in rows:
+        if r.accepted_at:
+            status = "accepted"
+        elif r.revoked_at:
+            status = "revoked"
+        else:
+            status = "pending"
+        out.append({"id": r.id, "email": r.email, "role": r.role, "status": status,
+                    "expires_at": _iso(r.expires_at), "created_at": _iso(r.created_at)})
+    return out
+
+
+def revoke_invitation(org_id: int, invite_id: int) -> bool:
+    with engine.begin() as conn:
+        r = conn.execute(text('''
+            UPDATE invitations SET revoked_at = now()
+            WHERE id = :id AND org_id = :org_id
+              AND accepted_at IS NULL AND revoked_at IS NULL
+        '''), {"id": invite_id, "org_id": org_id})
+        return r.rowcount > 0
+
+
+def get_open_invitation(token_hash: str) -> dict | None:
+    """Look up a usable invite (for the accept page). None if unknown, used, revoked or expired."""
+    with engine.connect() as conn:
+        r = conn.execute(text('''
+            SELECT i.email, i.role, o.name AS org_name
+            FROM invitations i
+            JOIN organizations o ON o.id = i.org_id
+            WHERE i.token_hash = :h
+              AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+              AND i.expires_at > now()
+        '''), {"h": token_hash}).fetchone()
+    return {"email": r.email, "role": r.role, "org_name": r.org_name} if r else None
+
+
+def accept_invitation(token_hash: str, email: str, username: str, password_hash: str) -> tuple[str, int | None]:
+    """Consume an invite and create the user, atomically.
+
+    Returns (status, user_id). status is one of: "ok", "invalid", "email_taken".
+    The UPDATE … WHERE accepted_at IS NULL … RETURNING is the single-use guard: of two
+    concurrent accepts, only one gets a row back. The org and role come from the invite row.
+    """
+    email = email.strip().lower()
+    try:
+        with engine.begin() as conn:
+            inv = conn.execute(text('''
+                UPDATE invitations SET accepted_at = now()
+                WHERE token_hash = :h
+                  AND email = :email
+                  AND accepted_at IS NULL AND revoked_at IS NULL
+                  AND expires_at > now()
+                RETURNING org_id, role
+            '''), {"h": token_hash, "email": email}).fetchone()
+            if inv is None:
+                return "invalid", None
+            user_id = conn.execute(text('''
+                INSERT INTO users (username, email, password_hash, org_id, role)
+                VALUES (:username, :email, :password_hash, :org_id, :role)
+                RETURNING id
+            '''), {"username": username, "email": email, "password_hash": password_hash,
+                   "org_id": inv.org_id, "role": inv.role}).scalar()
+            return "ok", user_id
+    except IntegrityError:
+        # users.email UNIQUE - the whole transaction (including the invite consume) rolled back.
+        return "email_taken", None
+
+
+# ============================================================
+# Refresh tokens
+# ============================================================
+def insert_refresh_token(jti, user_id, expires_at):
+    with engine.begin() as conn:
+        conn.execute(text('''
             INSERT INTO refresh_tokens (jti, user_id, expires_at)
             VALUES (:jti, :user_id, :expires_at)
-            '''
-        )
-        conn.execute(stmt, {
-            "jti": jti,
-            "user_id": user_id,
-            "expires_at": expires_at
-        })
-        conn.commit()
+        '''), {"jti": jti, "user_id": user_id, "expires_at": expires_at})
+
 
 def revoke_refresh_token(jti):
-    with engine.connect() as conn:
-        stmt = text(
-            '''
-            UPDATE refresh_tokens
-            SET revoked = TRUE
-            WHERE jti = :jti
-            '''
-        )
-        conn.execute(stmt, {"jti": jti})
-        conn.commit()
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE refresh_tokens SET revoked = TRUE WHERE jti = :jti"), {"jti": jti})
+
 
 def is_refresh_token_revoked(jti) -> bool:
     with engine.connect() as conn:
-        result = conn.execute(text(
-            '''
-            SELECT revoked
-            FROM refresh_tokens
-            WHERE jti = :jti
-            '''
-        ), {"jti": jti}).fetchone()
-        #  result is None or a row object with a 'revoked' attribute
-        if result is None:
-            return True  # treat non-existent token as revoked
-        return result.revoked
+        result = conn.execute(text("SELECT revoked FROM refresh_tokens WHERE jti = :jti"),
+                              {"jti": jti}).fetchone()
+    if result is None:
+        return True  # unknown token = revoked
+    return result.revoked
 
-# --- Device Provisioning Token (SLPT) Related Operations ---
-def insert_provisioning_token(slpt_value, user_id, enrollment_id, expires_at):
-    with engine.begin() as conn:
-        conn.execute(text(
-            '''
-            INSERT INTO provisioning_tokens (slpt_value, user_id, enrollment_id, expires_at)
-            VALUES (:slpt_value, :user_id, :enrollment_id, :expires_at)
-            '''
-        ), {
-            "slpt_value": slpt_value,
-            "user_id": user_id,
-            "enrollment_id": enrollment_id,
-            "expires_at": expires_at
-        })
 
-def get_provisioning_token(slpt_value) -> dict | None:
+# ============================================================
+# Device provisioning + activation
+# ============================================================
+def get_device_org(mac: str) -> int | None:
+    """org_id that owns this MAC, or None if the MAC has never been activated."""
     with engine.connect() as conn:
-        # fetch token, associated user, enrollment_id, and expiry
-        r = conn.execute(text(
-            "SELECT user_id, enrollment_id, expires_at, is_used FROM provisioning_tokens WHERE slpt_value = :slpt"
-        ), {"slpt": slpt_value}).mappings().first()
-        if r is None:
-            return None
-        return dict(r)
+        return conn.execute(text("SELECT org_id FROM devices WHERE device_mac = :mac"),
+                            {"mac": mac}).scalar()
 
-def activate_device_in_db(mac, user_id, mqtt_pass, os_version):
+
+def insert_provisioning_token(slpt_value, org_id, user_id, enrollment_id, expires_at):
     with engine.begin() as conn:
-        # Creating permanent device record
-        conn.execute(text(
-            '''
-            INSERT INTO devices (device_mac, user_id, mqtt_password, os_version) 
-            VALUES (:mac, :user_id, :mqtt_pass, :os_version)
-            ON CONFLICT (device_mac) DO UPDATE SET mqtt_password = :pass
-            '''
-        ), {
-            "mac": mac,
-            "user_id": user_id,
-            "mqtt_pass": mqtt_pass,
-            "pass": mqtt_pass,
-            "os_version": os_version
-        })
-        conn.execute(text(
-            "UPDATE provisioning_tokens SET is_used = TRUE WHERE enrollment_id = :mac"
-        ), {"mac": mac})
+        conn.execute(text('''
+            INSERT INTO provisioning_tokens (slpt_value, org_id, user_id, enrollment_id, expires_at)
+            VALUES (:slpt_value, :org_id, :user_id, :enrollment_id, :expires_at)
+        '''), {"slpt_value": slpt_value, "org_id": org_id, "user_id": user_id,
+               "enrollment_id": enrollment_id, "expires_at": expires_at})
 
-def get_devices_with_pieces_for_org(user_id: int) -> list:
+
+def activate_device_with_token(slpt: str, mac: str, os_version: str) -> tuple[str, int | None]:
+    """Validate + consume an SLPT and create/refresh the device row, in one transaction.
+
+    Returns (status, org_id). status: "ok", "invalid", "used", "mismatch", "expired", "owned_elsewhere".
+    The token row is locked FOR UPDATE so a token can only be consumed once even under races.
+    A MAC already owned by a different org is never moved or re-credentialed.
     """
-    List every device belonging to any user in the requesting user's organization.
-    Each device row is enriched with:
-      - `machine`:      paired machine (id + name) or None
-      - `latest_piece`: the most recent piece row (or None)
-      - `rollup`:       today's piece aggregates for that device
-    """
+    with engine.begin() as conn:
+        tok = conn.execute(text('''
+            SELECT id, org_id, user_id, enrollment_id, is_used, expires_at < now() AS expired
+            FROM provisioning_tokens
+            WHERE slpt_value = :slpt
+            FOR UPDATE
+        '''), {"slpt": slpt}).fetchone()
+        if tok is None:
+            return "invalid", None
+        if tok.is_used:
+            return "used", None
+        if tok.enrollment_id != mac:
+            return "mismatch", None
+        if tok.expired:
+            return "expired", None
+
+        owner = conn.execute(text("SELECT org_id FROM devices WHERE device_mac = :mac FOR UPDATE"),
+                             {"mac": mac}).scalar()
+        if owner is not None and owner != tok.org_id:
+            return "owned_elsewhere", None
+
+        conn.execute(text("UPDATE provisioning_tokens SET is_used = TRUE WHERE id = :id"),
+                     {"id": tok.id})
+        conn.execute(text('''
+            INSERT INTO devices (org_id, device_mac, os_version, created_by)
+            VALUES (:org_id, :mac, :os_version, :user_id)
+            ON CONFLICT (device_mac) DO UPDATE SET os_version = EXCLUDED.os_version
+        '''), {"org_id": tok.org_id, "mac": mac, "os_version": os_version, "user_id": tok.user_id})
+        return "ok", tok.org_id
+
+
+# ============================================================
+# Devices + pieces (dashboard reads)
+# ============================================================
+def get_devices_with_pieces_for_org(org_id: int) -> list:
+    """Every device in the org, with paired machine, today's rollup and latest piece."""
     with engine.connect() as conn:
-        result = conn.execute(text(
-            '''
-            WITH user_org AS (
-                SELECT organization FROM users WHERE id = :user_id
-            ),
-            org_devices AS (
-                SELECT
-                    d.id, d.device_mac, d.device_name, d.os_version,
-                    d.machine_id, d.created_at,
-                    m.name  AS machine_name,
-                    m.model AS machine_model
-                FROM devices d
-                JOIN users u   ON u.id = d.user_id
-                JOIN user_org o ON o.organization = u.organization
-                LEFT JOIN machines m ON m.id = d.machine_id
-            ),
-            piece_rollup AS (
+        result = conn.execute(text(f'''
+            WITH piece_rollup AS (
                 SELECT
                     device_mac,
                     COUNT(*)                       AS pieces_today,
@@ -185,12 +377,13 @@ def get_devices_with_pieces_for_org(user_id: int) -> list:
                     SUM(adjustment_count)          AS total_adjustments_today,
                     MAX(received_at)               AS last_piece_at
                 FROM pieces
-                WHERE received_at::date = CURRENT_DATE
+                WHERE org_id = :org_id
+                  AND received_at >= {DAY_START_SQL}
                 GROUP BY device_mac
             )
             SELECT
-                od.id, od.device_mac, od.device_name, od.os_version, od.created_at,
-                od.machine_id, od.machine_name, od.machine_model,
+                d.id, d.device_mac, d.device_name, d.os_version, d.created_at,
+                d.machine_id, m.name AS machine_name, m.model AS machine_model,
                 pr.pieces_today, pr.avg_cycle_time_ms, pr.avg_stitching_ratio,
                 pr.avg_trim_wipe_ms, pr.total_adjustments_today, pr.last_piece_at,
                 lp.piece_seq              AS latest_piece_seq,
@@ -201,230 +394,233 @@ def get_devices_with_pieces_for_org(user_id: int) -> list:
                 lp.trim_and_wipe_time_ms  AS latest_trim_wipe_ms,
                 lp.status                 AS latest_status,
                 lp.received_at            AS latest_received_at
-            FROM org_devices od
-            LEFT JOIN piece_rollup pr ON pr.device_mac = od.device_mac
+            FROM devices d
+            LEFT JOIN machines m ON m.id = d.machine_id
+            LEFT JOIN piece_rollup pr ON pr.device_mac = d.device_mac
             LEFT JOIN LATERAL (
                 SELECT piece_seq, total_cycle_time_ms, total_stitching_ms,
                        total_adjustment_ms, adjustment_count, trim_and_wipe_time_ms,
                        status, received_at
                 FROM pieces
-                WHERE device_mac = od.device_mac
+                WHERE device_mac = d.device_mac AND org_id = :org_id
                 ORDER BY received_at DESC
                 LIMIT 1
             ) lp ON TRUE
-            ORDER BY od.created_at DESC
-            '''
-        ), {"user_id": user_id}).fetchall()
+            WHERE d.org_id = :org_id
+            ORDER BY d.created_at DESC
+        '''), {"org_id": org_id}).fetchall()
 
-        devices = []
-        for r in result:
-            devices.append({
-                "id":            r.id,
-                "enrollment_id": r.device_mac,
-                "device_name":   r.device_name,
-                "os_version":    r.os_version,
-                "created_at":    r.created_at.isoformat() if r.created_at else None,
-                "machine": {
-                    "id":    r.machine_id,
-                    "name":  r.machine_name,
-                    "model": r.machine_model,
-                } if r.machine_id else None,
-                "rollup": {
-                    "pieces_today":            int(r.pieces_today or 0),
-                    "avg_cycle_time_ms":       float(r.avg_cycle_time_ms) if r.avg_cycle_time_ms is not None else None,
-                    "avg_stitching_ratio":     float(r.avg_stitching_ratio) if r.avg_stitching_ratio is not None else None,
-                    "avg_trim_wipe_ms":        float(r.avg_trim_wipe_ms) if r.avg_trim_wipe_ms is not None else None,
-                    "total_adjustments_today": int(r.total_adjustments_today or 0),
-                    "last_piece_at":           r.last_piece_at.isoformat() if r.last_piece_at else None,
-                },
-                "latest_piece": {
-                    "piece_seq":             r.latest_piece_seq,
-                    "total_cycle_time_ms":   r.latest_cycle_time_ms,
-                    "total_stitching_ms":    r.latest_stitching_ms,
-                    "total_adjustment_ms":   r.latest_adjustment_ms,
-                    "adjustment_count":      r.latest_adjustment_count,
-                    "trim_and_wipe_time_ms": r.latest_trim_wipe_ms,
-                    "status":                r.latest_status,
-                    "received_at":           r.latest_received_at.isoformat() if r.latest_received_at else None,
-                } if r.latest_received_at else None,
-            })
-        return devices
+    devices = []
+    for r in result:
+        devices.append({
+            "id":            r.id,
+            "enrollment_id": r.device_mac,
+            "device_name":   r.device_name,
+            "os_version":    r.os_version,
+            "created_at":    _iso(r.created_at),
+            "machine": {
+                "id":    r.machine_id,
+                "name":  r.machine_name,
+                "model": r.machine_model,
+            } if r.machine_id else None,
+            "rollup": {
+                "pieces_today":            int(r.pieces_today or 0),
+                "avg_cycle_time_ms":       _f(r.avg_cycle_time_ms),
+                "avg_stitching_ratio":     _f(r.avg_stitching_ratio),
+                "avg_trim_wipe_ms":        _f(r.avg_trim_wipe_ms),
+                "total_adjustments_today": int(r.total_adjustments_today or 0),
+                "last_piece_at":           _iso(r.last_piece_at),
+            },
+            "latest_piece": {
+                "piece_seq":             r.latest_piece_seq,
+                "total_cycle_time_ms":   r.latest_cycle_time_ms,
+                "total_stitching_ms":    r.latest_stitching_ms,
+                "total_adjustment_ms":   r.latest_adjustment_ms,
+                "adjustment_count":      r.latest_adjustment_count,
+                "trim_and_wipe_time_ms": r.latest_trim_wipe_ms,
+                "status":                r.latest_status,
+                "received_at":           _iso(r.latest_received_at),
+            } if r.latest_received_at else None,
+        })
+    return devices
 
 
-def get_device_in_org(device_id: int, user_id: int) -> dict | None:
-    """Fetch one device by id, scoped to the requester's organization (not just owner)."""
+def get_device_in_org(device_id: int, org_id: int) -> dict | None:
     with engine.connect() as conn:
-        row = conn.execute(text(
-            '''
-            SELECT d.id, d.device_mac, d.device_name
-            FROM devices d
-            JOIN users u ON u.id = d.user_id
-            WHERE d.id = :device_id
-              AND u.organization = (SELECT organization FROM users WHERE id = :user_id)
-            '''
-        ), {"device_id": device_id, "user_id": user_id}).fetchone()
-        if row is None:
-            return None
-        return {"id": row.id, "device_mac": row.device_mac, "device_name": row.device_name}
+        row = conn.execute(text('''
+            SELECT id, device_mac, device_name FROM devices
+            WHERE id = :device_id AND org_id = :org_id
+        '''), {"device_id": device_id, "org_id": org_id}).fetchone()
+    if row is None:
+        return None
+    return {"id": row.id, "device_mac": row.device_mac, "device_name": row.device_name}
 
 
-def get_pieces_for_device(device_mac: str, limit: int = 20) -> list:
-    """Return the last `limit` pieces for a device, oldest-first (chart-friendly)."""
+def get_pieces_for_device(org_id: int, device_mac: str, limit: int = 20) -> list:
+    """Last `limit` pieces for a device in this org, oldest-first (chart-friendly)."""
     with engine.connect() as conn:
-        result = conn.execute(text(
-            '''
+        result = conn.execute(text('''
             SELECT piece_seq, piece_started_at_ms, piece_completed_at_ms,
                    idle_before_ms, total_cycle_time_ms, total_stitching_ms,
                    total_adjustment_ms, total_stitches, avg_stitch_hz,
                    adjustment_count, trim_and_wipe_time_ms, status,
                    segments, received_at
             FROM pieces
-            WHERE device_mac = :device_mac
+            WHERE device_mac = :device_mac AND org_id = :org_id
             ORDER BY received_at DESC
             LIMIT :limit
-            '''
-        ), {"device_mac": device_mac, "limit": limit}).fetchall()
-        rows = list(reversed(result))
-        return [{
-            "piece_seq":             r.piece_seq,
-            "piece_started_at_ms":   r.piece_started_at_ms,
-            "piece_completed_at_ms": r.piece_completed_at_ms,
-            "idle_before_ms":        r.idle_before_ms,
-            "total_cycle_time_ms":   r.total_cycle_time_ms,
-            "total_stitching_ms":    r.total_stitching_ms,
-            "total_adjustment_ms":   r.total_adjustment_ms,
-            "total_stitches":        r.total_stitches,
-            "avg_stitch_hz":         float(r.avg_stitch_hz) if r.avg_stitch_hz is not None else None,
-            "adjustment_count":      r.adjustment_count,
-            "trim_and_wipe_time_ms": r.trim_and_wipe_time_ms,
-            "status":                r.status,
-            "segments":              r.segments,   # JSONB → list of dicts already
-            "received_at":           r.received_at.isoformat() if r.received_at else None,
-        } for r in rows]
+        '''), {"device_mac": device_mac, "org_id": org_id, "limit": limit}).fetchall()
+    rows = list(reversed(result))
+    return [{
+        "piece_seq":             r.piece_seq,
+        "piece_started_at_ms":   r.piece_started_at_ms,
+        "piece_completed_at_ms": r.piece_completed_at_ms,
+        "idle_before_ms":        r.idle_before_ms,
+        "total_cycle_time_ms":   r.total_cycle_time_ms,
+        "total_stitching_ms":    r.total_stitching_ms,
+        "total_adjustment_ms":   r.total_adjustment_ms,
+        "total_stitches":        r.total_stitches,
+        "avg_stitch_hz":         _f(r.avg_stitch_hz),
+        "adjustment_count":      r.adjustment_count,
+        "trim_and_wipe_time_ms": r.trim_and_wipe_time_ms,
+        "status":                r.status,
+        "segments":              r.segments,
+        "received_at":           _iso(r.received_at),
+    } for r in rows]
 
 
-def get_org_summary(user_id: int) -> dict:
-    """Org-wide roll-up for the header strip: devices, activity, throughput, stitching ratio."""
+def get_org_summary(org_id: int) -> dict:
+    """Org-wide roll-up for the dashboard header strip."""
     with engine.connect() as conn:
-        row = conn.execute(text(
-            '''
-            WITH user_org AS (
-                SELECT organization FROM users WHERE id = :user_id
-            ),
-            org_devices AS (
-                SELECT d.device_mac
-                FROM devices d
-                JOIN users u   ON u.id = d.user_id
-                JOIN user_org o ON o.organization = u.organization
-            ),
-            today AS (
-                SELECT device_mac, total_stitching_ms, total_cycle_time_ms,
+        row = conn.execute(text(f'''
+            WITH today AS (
+                SELECT total_stitching_ms, total_cycle_time_ms,
                        total_adjustment_ms, trim_and_wipe_time_ms
                 FROM pieces
-                WHERE device_mac IN (SELECT device_mac FROM org_devices)
-                  AND received_at::date = CURRENT_DATE
-            ),
-            active AS (
-                SELECT DISTINCT device_mac
-                FROM pieces
-                WHERE device_mac IN (SELECT device_mac FROM org_devices)
-                  AND received_at > NOW() - INTERVAL '5 minutes'
+                WHERE org_id = :org_id
+                  AND received_at >= {DAY_START_SQL}
             )
             SELECT
-                (SELECT COUNT(*) FROM org_devices)                              AS total_devices,
-                (SELECT COUNT(*) FROM active)                                   AS active_devices,
+                (SELECT COUNT(*) FROM devices WHERE org_id = :org_id)           AS total_devices,
+                (SELECT COUNT(DISTINCT device_mac) FROM pieces
+                  WHERE org_id = :org_id
+                    AND received_at > now() - INTERVAL '5 minutes')            AS active_devices,
                 (SELECT COUNT(*) FROM today)                                    AS pieces_today,
                 (SELECT COALESCE(SUM(total_stitching_ms), 0) FROM today)        AS sum_stitching_ms,
                 (SELECT COALESCE(SUM(total_cycle_time_ms), 0) FROM today)       AS sum_cycle_ms,
                 (SELECT COALESCE(SUM(total_adjustment_ms), 0) FROM today)       AS sum_adjustment_ms,
                 (SELECT COALESCE(AVG(trim_and_wipe_time_ms), 0) FROM today)     AS avg_trim_wipe_ms,
-                (SELECT organization FROM user_org)                             AS organization
-            '''
-        ), {"user_id": user_id}).fetchone()
+                (SELECT name FROM organizations WHERE id = :org_id)             AS organization
+        '''), {"org_id": org_id}).fetchone()
 
-        total   = int(row.total_devices or 0)
-        active  = int(row.active_devices or 0)
-        cycle   = int(row.sum_cycle_ms or 0)
-        stitch  = int(row.sum_stitching_ms or 0)
-        return {
-            "organization":         row.organization,
-            "total_devices":        total,
-            "active_devices":       active,
-            "idle_devices":         max(total - active, 0),
-            "pieces_today":         int(row.pieces_today or 0),
-            "stitching_ratio_pct":  (stitch * 100.0 / cycle) if cycle > 0 else 0.0,
-            "sum_stitching_ms":     stitch,
-            "sum_cycle_ms":         cycle,
-            "sum_adjustment_ms":    int(row.sum_adjustment_ms or 0),
-            "avg_trim_wipe_ms":     float(row.avg_trim_wipe_ms) if row.avg_trim_wipe_ms is not None else 0.0,
-        }
-
-
-# ============================================================
-# Machines — first-class entities that persist across device swaps.
-# ============================================================
-
-def _get_user_org(user_id: int) -> str | None:
-    with engine.connect() as conn:
-        row = conn.execute(
-            text("SELECT organization FROM users WHERE id = :id"),
-            {"id": user_id},
-        ).fetchone()
-        return row.organization if row else None
-
-
-def create_machine(user_id: int, name: str, model: str | None = None,
-                   serial_number: str | None = None, description: str | None = None,
-                   max_rpm: int = 0) -> dict | None:
-    """Create a machine owned by user_id, scoped to their organization."""
-    org = _get_user_org(user_id)
-    if org is None:
-        return None
-    with engine.begin() as conn:
-        row = conn.execute(text(
-            '''
-            INSERT INTO machines (name, model, serial_number, description,
-                                  max_rpm, user_id, organization)
-            VALUES (:name, :model, :serial_number, :description,
-                    :max_rpm, :user_id, :organization)
-            RETURNING id, name, model, serial_number, description, max_rpm, created_at
-            '''
-        ), {
-            "name": name, "model": model, "serial_number": serial_number,
-            "description": description, "max_rpm": max_rpm,
-            "user_id": user_id, "organization": org,
-        }).fetchone()
+    total  = int(row.total_devices or 0)
+    active = int(row.active_devices or 0)
+    cycle  = int(row.sum_cycle_ms or 0)
+    stitch = int(row.sum_stitching_ms or 0)
     return {
-        "id":            row.id,
-        "name":          row.name,
-        "model":         row.model,
-        "serial_number": row.serial_number,
-        "description":   row.description,
-        "max_rpm":       row.max_rpm,
-        "created_at":    row.created_at.isoformat(),
+        "organization":        row.organization,
+        "total_devices":       total,
+        "active_devices":      active,
+        "idle_devices":        max(total - active, 0),
+        "pieces_today":        int(row.pieces_today or 0),
+        "stitching_ratio_pct": (stitch * 100.0 / cycle) if cycle > 0 else 0.0,
+        "sum_stitching_ms":    stitch,
+        "sum_cycle_ms":        cycle,
+        "sum_adjustment_ms":   int(row.sum_adjustment_ms or 0),
+        "avg_trim_wipe_ms":    _f(row.avg_trim_wipe_ms) or 0.0,
     }
 
 
-def get_machines_for_org(user_id: int) -> list:
-    """
-    List every machine in the requester's organization, each enriched with:
-      - `device`:       the paired device (mac + id) or None
-      - `latest_piece`: most recent piece attributed to this machine
-      - `rollup`:       today's aggregates
-    """
+def get_org_hourly_throughput(org_id: int) -> list:
+    """Today's pieces per local hour (0..23) in the org's timezone. Only hours with pieces."""
     with engine.connect() as conn:
-        result = conn.execute(text(
-            '''
-            WITH user_org AS (
-                SELECT organization FROM users WHERE id = :user_id
-            ),
-            org_machines AS (
-                SELECT m.id, m.name, m.model, m.serial_number, m.description,
-                       m.max_rpm, m.created_at
-                FROM machines m
-                JOIN user_org o ON o.organization = m.organization
-            ),
-            piece_rollup AS (
+        rows = conn.execute(text(f'''
+            SELECT EXTRACT(HOUR FROM received_at AT TIME ZONE {ORG_TZ_SQL})::int AS hour,
+                   COUNT(*) AS piece_count
+            FROM pieces
+            WHERE org_id = :org_id
+              AND received_at >= {DAY_START_SQL}
+            GROUP BY hour
+            ORDER BY hour
+        '''), {"org_id": org_id}).fetchall()
+    return [{"hour": int(r.hour), "piece_count": int(r.piece_count)} for r in rows]
+
+
+# ============================================================
+# Ingest (called by mqtt_ingestor.py)
+# ============================================================
+def insert_piece(device_mac: str, p: dict) -> bool:
+    """Insert one piece, snapshotting org_id, machine_id and line_id from the device's current state.
+
+    Returns False (nothing inserted) if the MAC has no devices row - e.g. a device that was
+    removed, or a client publishing under a MAC nobody activated.
+    """
+    with engine.begin() as conn:
+        r = conn.execute(text('''
+            INSERT INTO pieces (
+                org_id, device_mac, machine_id, line_id, piece_seq,
+                piece_started_at_ms, piece_completed_at_ms,
+                idle_before_ms, total_cycle_time_ms,
+                total_stitching_ms, total_adjustment_ms,
+                total_stitches, avg_stitch_hz,
+                adjustment_count, trim_and_wipe_time_ms,
+                status, segments
+            )
+            SELECT
+                d.org_id, d.device_mac, d.machine_id, ls.line_id, :piece_seq,
+                :piece_started_at_ms, :piece_completed_at_ms,
+                :idle_before_ms, :total_cycle_time_ms,
+                :total_stitching_ms, :total_adjustment_ms,
+                :total_stitches, :avg_stitch_hz,
+                :adjustment_count, :trim_and_wipe_time_ms,
+                :status, CAST(:segments AS JSONB)
+            FROM devices d
+            LEFT JOIN line_stations ls ON ls.machine_id = d.machine_id
+            WHERE d.device_mac = :device_mac
+        '''), {
+            "device_mac":            device_mac,
+            "piece_seq":             p.get("piece_seq"),
+            "piece_started_at_ms":   p.get("piece_started_at_ms"),
+            "piece_completed_at_ms": p.get("piece_completed_at_ms"),
+            "idle_before_ms":        p.get("idle_before_ms"),
+            "total_cycle_time_ms":   p.get("total_cycle_time_ms"),
+            "total_stitching_ms":    p.get("total_stitching_ms"),
+            "total_adjustment_ms":   p.get("total_adjustment_ms"),
+            "total_stitches":        p.get("total_stitches"),
+            "avg_stitch_hz":         p.get("avg_stitch_hz"),
+            "adjustment_count":      p.get("adjustment_count"),
+            "trim_and_wipe_time_ms": p.get("trim_and_wipe_time_ms"),
+            "status":                p.get("status"),
+            "segments":              json.dumps(p.get("segments", [])),
+        })
+        return r.rowcount > 0
+
+
+# ============================================================
+# Machines
+# ============================================================
+def create_machine(org_id: int, user_id: int, name: str, model: str | None = None,
+                   serial_number: str | None = None, description: str | None = None,
+                   max_rpm: int = 0) -> dict:
+    with engine.begin() as conn:
+        row = conn.execute(text('''
+            INSERT INTO machines (org_id, name, model, serial_number, description, max_rpm, created_by)
+            VALUES (:org_id, :name, :model, :serial_number, :description, :max_rpm, :user_id)
+            RETURNING id, name, model, serial_number, description, max_rpm, created_at
+        '''), {"org_id": org_id, "name": name, "model": model, "serial_number": serial_number,
+               "description": description, "max_rpm": max_rpm, "user_id": user_id}).fetchone()
+    return {
+        "id": row.id, "name": row.name, "model": row.model,
+        "serial_number": row.serial_number, "description": row.description,
+        "max_rpm": row.max_rpm, "created_at": _iso(row.created_at),
+    }
+
+
+def get_machines_for_org(org_id: int) -> list:
+    """Every machine in the org with paired device, today's rollup and latest piece."""
+    with engine.connect() as conn:
+        result = conn.execute(text(f'''
+            WITH piece_rollup AS (
                 SELECT
                     machine_id,
                     COUNT(*)                      AS pieces_today,
@@ -434,13 +630,14 @@ def get_machines_for_org(user_id: int) -> list:
                     SUM(adjustment_count)         AS total_adjustments_today,
                     MAX(received_at)              AS last_piece_at
                 FROM pieces
-                WHERE received_at::date = CURRENT_DATE
+                WHERE org_id = :org_id
+                  AND received_at >= {DAY_START_SQL}
                   AND machine_id IS NOT NULL
                 GROUP BY machine_id
             )
             SELECT
-                om.id, om.name, om.model, om.serial_number, om.description,
-                om.max_rpm, om.created_at,
+                m.id, m.name, m.model, m.serial_number, m.description,
+                m.max_rpm, m.created_at,
                 d.id           AS device_id,
                 d.device_mac   AS device_mac,
                 d.device_name  AS device_name,
@@ -453,189 +650,143 @@ def get_machines_for_org(user_id: int) -> list:
                 lp.adjustment_count      AS latest_adjustment_count,
                 lp.status                AS latest_status,
                 lp.received_at           AS latest_received_at
-            FROM org_machines om
-            LEFT JOIN devices d ON d.machine_id = om.id
-            LEFT JOIN piece_rollup pr ON pr.machine_id = om.id
+            FROM machines m
+            LEFT JOIN devices d ON d.machine_id = m.id
+            LEFT JOIN piece_rollup pr ON pr.machine_id = m.id
             LEFT JOIN LATERAL (
                 SELECT piece_seq, total_cycle_time_ms, total_stitching_ms,
                        total_adjustment_ms, adjustment_count, status, received_at
                 FROM pieces
-                WHERE machine_id = om.id
+                WHERE machine_id = m.id
                 ORDER BY received_at DESC
                 LIMIT 1
             ) lp ON TRUE
-            ORDER BY om.created_at DESC
-            '''
-        ), {"user_id": user_id}).fetchall()
+            WHERE m.org_id = :org_id
+            ORDER BY m.created_at DESC
+        '''), {"org_id": org_id}).fetchall()
 
-        out = []
-        for r in result:
-            out.append({
-                "id":            r.id,
-                "name":          r.name,
-                "model":         r.model,
-                "serial_number": r.serial_number,
-                "description":   r.description,
-                "max_rpm":       r.max_rpm,
-                "created_at":    r.created_at.isoformat() if r.created_at else None,
-                "device": {
-                    "id":          r.device_id,
-                    "device_mac":  r.device_mac,
-                    "device_name": r.device_name,
-                } if r.device_id else None,
-                "rollup": {
-                    "pieces_today":            int(r.pieces_today or 0),
-                    "avg_cycle_time_ms":       float(r.avg_cycle_time_ms) if r.avg_cycle_time_ms is not None else None,
-                    "avg_stitching_ratio":     float(r.avg_stitching_ratio) if r.avg_stitching_ratio is not None else None,
-                    "avg_trim_wipe_ms":        float(r.avg_trim_wipe_ms) if r.avg_trim_wipe_ms is not None else None,
-                    "total_adjustments_today": int(r.total_adjustments_today or 0),
-                    "last_piece_at":           r.last_piece_at.isoformat() if r.last_piece_at else None,
-                },
-                "latest_piece": {
-                    "piece_seq":           r.latest_piece_seq,
-                    "total_cycle_time_ms": r.latest_cycle_time_ms,
-                    "total_stitching_ms":  r.latest_stitching_ms,
-                    "total_adjustment_ms": r.latest_adjustment_ms,
-                    "adjustment_count":    r.latest_adjustment_count,
-                    "status":              r.latest_status,
-                    "received_at":         r.latest_received_at.isoformat() if r.latest_received_at else None,
-                } if r.latest_received_at else None,
-            })
-        return out
+    out = []
+    for r in result:
+        out.append({
+            "id":            r.id,
+            "name":          r.name,
+            "model":         r.model,
+            "serial_number": r.serial_number,
+            "description":   r.description,
+            "max_rpm":       r.max_rpm,
+            "created_at":    _iso(r.created_at),
+            "device": {
+                "id":          r.device_id,
+                "device_mac":  r.device_mac,
+                "device_name": r.device_name,
+            } if r.device_id else None,
+            "rollup": {
+                "pieces_today":            int(r.pieces_today or 0),
+                "avg_cycle_time_ms":       _f(r.avg_cycle_time_ms),
+                "avg_stitching_ratio":     _f(r.avg_stitching_ratio),
+                "avg_trim_wipe_ms":        _f(r.avg_trim_wipe_ms),
+                "total_adjustments_today": int(r.total_adjustments_today or 0),
+                "last_piece_at":           _iso(r.last_piece_at),
+            },
+            "latest_piece": {
+                "piece_seq":           r.latest_piece_seq,
+                "total_cycle_time_ms": r.latest_cycle_time_ms,
+                "total_stitching_ms":  r.latest_stitching_ms,
+                "total_adjustment_ms": r.latest_adjustment_ms,
+                "adjustment_count":    r.latest_adjustment_count,
+                "status":              r.latest_status,
+                "received_at":         _iso(r.latest_received_at),
+            } if r.latest_received_at else None,
+        })
+    return out
 
 
-def get_machine_for_org(machine_id: int, user_id: int) -> dict | None:
-    """Fetch one machine, org-scoped. Returns None if not in the requester's org."""
+def get_machine_for_org(machine_id: int, org_id: int) -> dict | None:
     with engine.connect() as conn:
-        row = conn.execute(text(
-            '''
-            SELECT m.id, m.name, m.model, m.serial_number, m.description,
-                   m.max_rpm, m.created_at
-            FROM machines m
-            JOIN users u ON u.id = m.user_id
-            WHERE m.id = :machine_id
-              AND m.organization = (SELECT organization FROM users WHERE id = :user_id)
-            '''
-        ), {"machine_id": machine_id, "user_id": user_id}).fetchone()
-        if row is None:
-            return None
-        return {
-            "id":            row.id,
-            "name":          row.name,
-            "model":         row.model,
-            "serial_number": row.serial_number,
-            "description":   row.description,
-            "max_rpm":       row.max_rpm,
-            "created_at":    row.created_at.isoformat() if row.created_at else None,
-        }
+        row = conn.execute(text('''
+            SELECT id, name, model, serial_number, description, max_rpm, created_at
+            FROM machines
+            WHERE id = :machine_id AND org_id = :org_id
+        '''), {"machine_id": machine_id, "org_id": org_id}).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row.id, "name": row.name, "model": row.model,
+        "serial_number": row.serial_number, "description": row.description,
+        "max_rpm": row.max_rpm, "created_at": _iso(row.created_at),
+    }
 
 
-def update_machine(machine_id: int, user_id: int, fields: dict) -> bool:
-    """Update selected columns on a machine, org-scoped. Returns True if a row was updated."""
+def update_machine(machine_id: int, org_id: int, fields: dict) -> bool:
     allowed = {"name", "model", "serial_number", "description", "max_rpm"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return False
+    # Column names come only from the `allowed` whitelist above; values are bound.
     set_clause = ", ".join(f"{k} = :{k}" for k in updates)
-    params = {**updates, "machine_id": machine_id, "user_id": user_id}
+    params = {**updates, "machine_id": machine_id, "org_id": org_id}
     with engine.begin() as conn:
         r = conn.execute(text(f"""
-            UPDATE machines
-            SET {set_clause}
-            WHERE id = :machine_id
-              AND organization = (SELECT organization FROM users WHERE id = :user_id)
+            UPDATE machines SET {set_clause}
+            WHERE id = :machine_id AND org_id = :org_id
         """), params)
         return r.rowcount > 0
 
 
-def delete_machine(machine_id: int, user_id: int) -> bool:
-    """Delete a machine, org-scoped. Devices previously paired to it are unpaired."""
+def delete_machine(machine_id: int, org_id: int) -> bool:
     with engine.begin() as conn:
-        r = conn.execute(text("""
-            DELETE FROM machines
-            WHERE id = :machine_id
-              AND organization = (SELECT organization FROM users WHERE id = :user_id)
-        """), {"machine_id": machine_id, "user_id": user_id})
+        r = conn.execute(text("DELETE FROM machines WHERE id = :machine_id AND org_id = :org_id"),
+                         {"machine_id": machine_id, "org_id": org_id})
         return r.rowcount > 0
 
 
-def pair_device_to_machine(machine_id: int, device_id: int, user_id: int) -> tuple[bool, str]:
-    """Bind a device to a machine. Both must be in the requester's org."""
+def pair_device_to_machine(machine_id: int, device_id: int, org_id: int) -> tuple[bool, str]:
+    """Bind a device to a machine. Both must be in the caller's org."""
     with engine.begin() as conn:
-        # Both org-scoped in one shot: verify + update
         r = conn.execute(text('''
-            UPDATE devices
-            SET machine_id = :machine_id
-            WHERE id = :device_id
-              AND user_id IN (
-                  SELECT id FROM users
-                  WHERE organization = (SELECT organization FROM users WHERE id = :user_id)
-              )
-              AND EXISTS (
-                  SELECT 1 FROM machines
-                  WHERE id = :machine_id
-                    AND organization = (SELECT organization FROM users WHERE id = :user_id)
-              )
-        '''), {"machine_id": machine_id, "device_id": device_id, "user_id": user_id})
+            UPDATE devices SET machine_id = :machine_id
+            WHERE id = :device_id AND org_id = :org_id
+              AND EXISTS (SELECT 1 FROM machines WHERE id = :machine_id AND org_id = :org_id)
+        '''), {"machine_id": machine_id, "device_id": device_id, "org_id": org_id})
         if r.rowcount == 0:
             return False, "device or machine not found in your organization"
         return True, "paired"
 
 
-def unpair_device_from_machine(machine_id: int, user_id: int) -> bool:
-    """Unpair whichever device is currently attached to this machine, org-scoped."""
+def unpair_device_from_machine(machine_id: int, org_id: int) -> bool:
     with engine.begin() as conn:
         r = conn.execute(text('''
-            UPDATE devices
-            SET machine_id = NULL
-            WHERE machine_id = :machine_id
-              AND user_id IN (
-                  SELECT id FROM users
-                  WHERE organization = (SELECT organization FROM users WHERE id = :user_id)
-              )
-        '''), {"machine_id": machine_id, "user_id": user_id})
+            UPDATE devices SET machine_id = NULL
+            WHERE machine_id = :machine_id AND org_id = :org_id
+        '''), {"machine_id": machine_id, "org_id": org_id})
         return r.rowcount > 0
 
 
 # ============================================================
-# Lines — machines assembled into ordered stations for line balancing.
+# Lines
 # ============================================================
-
-def create_line(user_id: int, name: str, description: str | None = None) -> dict | None:
-    org = _get_user_org(user_id)
-    if org is None:
-        return None
+def create_line(org_id: int, user_id: int, name: str, description: str | None = None) -> dict:
     with engine.begin() as conn:
         row = conn.execute(text('''
-            INSERT INTO lines (name, description, organization, user_id)
-            VALUES (:name, :description, :organization, :user_id)
+            INSERT INTO lines (org_id, name, description, created_by)
+            VALUES (:org_id, :name, :description, :user_id)
             RETURNING id, name, description, created_at
-        '''), {"name": name, "description": description, "organization": org, "user_id": user_id}).fetchone()
-    return {
-        "id":          row.id,
-        "name":        row.name,
-        "description": row.description,
-        "created_at":  row.created_at.isoformat(),
-        "stations":    [],
-    }
+        '''), {"org_id": org_id, "name": name, "description": description,
+               "user_id": user_id}).fetchone()
+    return {"id": row.id, "name": row.name, "description": row.description,
+            "created_at": _iso(row.created_at), "stations": []}
 
 
-def get_lines_for_org(user_id: int) -> list:
-    """List every line in the org with station count + today's rollup + bottleneck hint."""
+def get_lines_for_org(org_id: int) -> list:
+    """Every line in the org with station count + today's rollup."""
     with engine.connect() as conn:
-        result = conn.execute(text('''
-            WITH user_org AS (
-                SELECT organization FROM users WHERE id = :user_id
-            ),
-            org_lines AS (
-                SELECT l.id, l.name, l.description, l.created_at
-                FROM lines l
-                JOIN user_org uo ON uo.organization = l.organization
-            ),
-            station_counts AS (
-                SELECT line_id, COUNT(*) AS station_count
-                FROM line_stations
-                GROUP BY line_id
+        result = conn.execute(text(f'''
+            WITH station_counts AS (
+                SELECT ls.line_id, COUNT(*) AS station_count
+                FROM line_stations ls
+                JOIN lines l ON l.id = ls.line_id
+                WHERE l.org_id = :org_id
+                GROUP BY ls.line_id
             ),
             line_rollup AS (
                 SELECT
@@ -645,50 +796,48 @@ def get_lines_for_org(user_id: int) -> list:
                     AVG(total_stitching_ms::float / NULLIF(total_cycle_time_ms, 0)) AS avg_stitching_ratio,
                     MAX(received_at)           AS last_piece_at
                 FROM pieces
-                WHERE received_at::date = CURRENT_DATE
+                WHERE org_id = :org_id
+                  AND received_at >= {DAY_START_SQL}
                   AND line_id IS NOT NULL
                 GROUP BY line_id
             )
-            SELECT ol.id, ol.name, ol.description, ol.created_at,
+            SELECT l.id, l.name, l.description, l.created_at,
                    COALESCE(sc.station_count, 0)  AS station_count,
                    lr.pieces_today, lr.avg_cycle_time_ms, lr.avg_stitching_ratio,
                    lr.last_piece_at
-            FROM org_lines ol
-            LEFT JOIN station_counts sc ON sc.line_id = ol.id
-            LEFT JOIN line_rollup    lr ON lr.line_id = ol.id
-            ORDER BY ol.created_at DESC
-        '''), {"user_id": user_id}).fetchall()
-
-        return [{
-            "id":            r.id,
-            "name":          r.name,
-            "description":   r.description,
-            "created_at":    r.created_at.isoformat() if r.created_at else None,
-            "station_count": int(r.station_count or 0),
-            "rollup": {
-                "pieces_today":        int(r.pieces_today or 0),
-                "avg_cycle_time_ms":   float(r.avg_cycle_time_ms) if r.avg_cycle_time_ms is not None else None,
-                "avg_stitching_ratio": float(r.avg_stitching_ratio) if r.avg_stitching_ratio is not None else None,
-                "last_piece_at":       r.last_piece_at.isoformat() if r.last_piece_at else None,
-            },
-        } for r in result]
-
-
-def get_line_for_org(line_id: int, user_id: int) -> dict | None:
-    """Line detail — all stations left-to-right with per-machine rollups + is_bottleneck flag."""
-    with engine.connect() as conn:
-        # Line header
-        line = conn.execute(text('''
-            SELECT l.id, l.name, l.description, l.created_at
             FROM lines l
-            WHERE l.id = :line_id
-              AND l.organization = (SELECT organization FROM users WHERE id = :user_id)
-        '''), {"line_id": line_id, "user_id": user_id}).fetchone()
+            LEFT JOIN station_counts sc ON sc.line_id = l.id
+            LEFT JOIN line_rollup    lr ON lr.line_id = l.id
+            WHERE l.org_id = :org_id
+            ORDER BY l.created_at DESC
+        '''), {"org_id": org_id}).fetchall()
+
+    return [{
+        "id":            r.id,
+        "name":          r.name,
+        "description":   r.description,
+        "created_at":    _iso(r.created_at),
+        "station_count": int(r.station_count or 0),
+        "rollup": {
+            "pieces_today":        int(r.pieces_today or 0),
+            "avg_cycle_time_ms":   _f(r.avg_cycle_time_ms),
+            "avg_stitching_ratio": _f(r.avg_stitching_ratio),
+            "last_piece_at":       _iso(r.last_piece_at),
+        },
+    } for r in result]
+
+
+def get_line_for_org(line_id: int, org_id: int) -> dict | None:
+    """Line detail - stations left-to-right with per-machine rollups + is_bottleneck flag."""
+    with engine.connect() as conn:
+        line = conn.execute(text('''
+            SELECT id, name, description, created_at FROM lines
+            WHERE id = :line_id AND org_id = :org_id
+        '''), {"line_id": line_id, "org_id": org_id}).fetchone()
         if line is None:
             return None
 
-        # Stations with machine + device + today's rollup
-        stations = conn.execute(text('''
+        stations = conn.execute(text(f'''
             WITH per_machine AS (
                 SELECT machine_id,
                        COUNT(*)                       AS pieces_today,
@@ -698,7 +847,8 @@ def get_line_for_org(line_id: int, user_id: int) -> dict | None:
                        MAX(received_at)               AS last_piece_at
                 FROM pieces
                 WHERE line_id = :line_id
-                  AND received_at::date = CURRENT_DATE
+                  AND org_id = :org_id
+                  AND received_at >= {DAY_START_SQL}
                 GROUP BY machine_id
             )
             SELECT ls.id AS station_id, ls.station_index,
@@ -712,126 +862,107 @@ def get_line_for_org(line_id: int, user_id: int) -> dict | None:
             LEFT JOIN per_machine pm ON pm.machine_id = m.id
             WHERE ls.line_id = :line_id
             ORDER BY ls.station_index ASC
-        '''), {"line_id": line_id}).fetchall()
+        '''), {"line_id": line_id, "org_id": org_id}).fetchall()
 
-        station_list = []
-        max_cycle = None
-        max_cycle_station_id = None
-        for s in stations:
-            entry = {
-                "station_id":    s.station_id,
-                "station_index": s.station_index,
-                "machine": {
-                    "id":    s.machine_id,
-                    "name":  s.machine_name,
-                    "model": s.machine_model,
-                },
-                "device": {
-                    "id":         s.device_id,
-                    "device_mac": s.device_mac,
-                } if s.device_id else None,
-                "rollup": {
-                    "pieces_today":        int(s.pieces_today or 0),
-                    "avg_cycle_time_ms":   float(s.avg_cycle_time_ms) if s.avg_cycle_time_ms is not None else None,
-                    "avg_stitching_ratio": float(s.avg_stitching_ratio) if s.avg_stitching_ratio is not None else None,
-                    "avg_idle_before_ms":  float(s.avg_idle_before_ms) if s.avg_idle_before_ms is not None else None,
-                    "last_piece_at":       s.last_piece_at.isoformat() if s.last_piece_at else None,
-                },
-                "is_bottleneck": False,   # filled after loop
-            }
-            station_list.append(entry)
-            if s.avg_cycle_time_ms is not None:
-                if max_cycle is None or s.avg_cycle_time_ms > max_cycle:
-                    max_cycle = s.avg_cycle_time_ms
-                    max_cycle_station_id = s.station_id
+    station_list = []
+    max_cycle = None
+    max_cycle_station_id = None
+    for s in stations:
+        station_list.append({
+            "station_id":    s.station_id,
+            "station_index": s.station_index,
+            "machine": {"id": s.machine_id, "name": s.machine_name, "model": s.machine_model},
+            "device": {"id": s.device_id, "device_mac": s.device_mac} if s.device_id else None,
+            "rollup": {
+                "pieces_today":        int(s.pieces_today or 0),
+                "avg_cycle_time_ms":   _f(s.avg_cycle_time_ms),
+                "avg_stitching_ratio": _f(s.avg_stitching_ratio),
+                "avg_idle_before_ms":  _f(s.avg_idle_before_ms),
+                "last_piece_at":       _iso(s.last_piece_at),
+            },
+            "is_bottleneck": False,
+        })
+        if s.avg_cycle_time_ms is not None and (max_cycle is None or s.avg_cycle_time_ms > max_cycle):
+            max_cycle = s.avg_cycle_time_ms
+            max_cycle_station_id = s.station_id
 
-        # Bottleneck = station with the longest average cycle time today (needs ≥2 stations with data)
-        stations_with_data = sum(1 for e in station_list if e["rollup"]["avg_cycle_time_ms"] is not None)
-        if max_cycle_station_id is not None and stations_with_data >= 2:
-            for e in station_list:
-                if e["station_id"] == max_cycle_station_id:
-                    e["is_bottleneck"] = True
+    # Bottleneck = longest average cycle time today (needs >= 2 stations with data)
+    stations_with_data = sum(1 for e in station_list if e["rollup"]["avg_cycle_time_ms"] is not None)
+    if max_cycle_station_id is not None and stations_with_data >= 2:
+        for e in station_list:
+            if e["station_id"] == max_cycle_station_id:
+                e["is_bottleneck"] = True
 
-        return {
-            "id":          line.id,
-            "name":        line.name,
-            "description": line.description,
-            "created_at":  line.created_at.isoformat() if line.created_at else None,
-            "stations":    station_list,
-        }
+    return {
+        "id":          line.id,
+        "name":        line.name,
+        "description": line.description,
+        "created_at":  _iso(line.created_at),
+        "stations":    station_list,
+    }
 
 
-def update_line(line_id: int, user_id: int, fields: dict) -> bool:
+def update_line(line_id: int, org_id: int, fields: dict) -> bool:
     allowed = {"name", "description"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return False
     set_clause = ", ".join(f"{k} = :{k}" for k in updates)
-    params = {**updates, "line_id": line_id, "user_id": user_id}
+    params = {**updates, "line_id": line_id, "org_id": org_id}
     with engine.begin() as conn:
         r = conn.execute(text(f'''
             UPDATE lines SET {set_clause}
-            WHERE id = :line_id
-              AND organization = (SELECT organization FROM users WHERE id = :user_id)
+            WHERE id = :line_id AND org_id = :org_id
         '''), params)
         return r.rowcount > 0
 
 
-def delete_line(line_id: int, user_id: int) -> bool:
+def delete_line(line_id: int, org_id: int) -> bool:
     with engine.begin() as conn:
-        r = conn.execute(text('''
-            DELETE FROM lines
-            WHERE id = :line_id
-              AND organization = (SELECT organization FROM users WHERE id = :user_id)
-        '''), {"line_id": line_id, "user_id": user_id})
+        r = conn.execute(text("DELETE FROM lines WHERE id = :line_id AND org_id = :org_id"),
+                         {"line_id": line_id, "org_id": org_id})
         return r.rowcount > 0
 
 
-def add_station_to_line(line_id: int, machine_id: int, user_id: int) -> tuple[bool, str]:
-    """Append a machine to the end of the line. Both must be in the requester's org."""
+def add_station_to_line(line_id: int, machine_id: int, org_id: int) -> tuple[bool, str]:
+    """Append a machine to the end of the line. Line and machine must both be in the org."""
     with engine.begin() as conn:
-        # Verify both belong to this org
         ok = conn.execute(text('''
             SELECT 1
             FROM lines l, machines m
             WHERE l.id = :line_id AND m.id = :machine_id
-              AND l.organization = (SELECT organization FROM users WHERE id = :user_id)
-              AND m.organization = (SELECT organization FROM users WHERE id = :user_id)
-        '''), {"line_id": line_id, "machine_id": machine_id, "user_id": user_id}).fetchone()
+              AND l.org_id = :org_id AND m.org_id = :org_id
+        '''), {"line_id": line_id, "machine_id": machine_id, "org_id": org_id}).fetchone()
         if not ok:
             return False, "line or machine not in your organization"
 
-        # Next available index
-        next_idx = conn.execute(text('''
-            SELECT COALESCE(MAX(station_index), 0) + 1 AS next_idx
-            FROM line_stations WHERE line_id = :line_id
-        '''), {"line_id": line_id}).fetchone().next_idx
+        on_line = conn.execute(text("SELECT 1 FROM line_stations WHERE machine_id = :machine_id"),
+                               {"machine_id": machine_id}).fetchone()
+        if on_line:
+            return False, "machine is already on a line"
 
-        try:
-            conn.execute(text('''
-                INSERT INTO line_stations (line_id, machine_id, station_index)
-                VALUES (:line_id, :machine_id, :station_index)
-            '''), {"line_id": line_id, "machine_id": machine_id, "station_index": next_idx})
-        except Exception as e:
-            return False, f"machine may already be on another line: {e}"
+        next_idx = conn.execute(text('''
+            SELECT COALESCE(MAX(station_index), 0) + 1
+            FROM line_stations WHERE line_id = :line_id
+        '''), {"line_id": line_id}).scalar()
+
+        conn.execute(text('''
+            INSERT INTO line_stations (line_id, machine_id, station_index)
+            VALUES (:line_id, :machine_id, :station_index)
+        '''), {"line_id": line_id, "machine_id": machine_id, "station_index": next_idx})
     return True, "added"
 
 
-def remove_station(line_id: int, station_id: int, user_id: int) -> bool:
+def remove_station(line_id: int, station_id: int, org_id: int) -> bool:
     """Remove one station and re-pack the remaining indices to keep them contiguous."""
     with engine.begin() as conn:
-        # Delete only if the line belongs to the requester's org
         r = conn.execute(text('''
             DELETE FROM line_stations
             WHERE id = :station_id AND line_id = :line_id
-              AND line_id IN (
-                  SELECT id FROM lines
-                  WHERE organization = (SELECT organization FROM users WHERE id = :user_id)
-              )
-        '''), {"station_id": station_id, "line_id": line_id, "user_id": user_id})
+              AND line_id IN (SELECT id FROM lines WHERE org_id = :org_id)
+        '''), {"station_id": station_id, "line_id": line_id, "org_id": org_id})
         if r.rowcount == 0:
             return False
-        # Re-pack indices so 1..N contiguous. Update via a subquery pattern that PG accepts.
         conn.execute(text('''
             WITH ordered AS (
                 SELECT id, ROW_NUMBER() OVER (ORDER BY station_index) AS new_idx
@@ -846,46 +977,17 @@ def remove_station(line_id: int, station_id: int, user_id: int) -> bool:
         return True
 
 
-def get_org_hourly_throughput(user_id: int) -> list:
-    """
-    Today's piece count grouped by hour (0..23) for the requester's organization.
-    Returns [{"hour": 0..23, "piece_count": N}, ...] — one entry per hour that
-    had at least one piece.
-    """
-    with engine.connect() as conn:
-        rows = conn.execute(text('''
-            WITH user_org AS (
-                SELECT organization FROM users WHERE id = :user_id
-            ),
-            org_devices AS (
-                SELECT d.device_mac
-                FROM devices d
-                JOIN users u   ON u.id = d.user_id
-                JOIN user_org o ON o.organization = u.organization
-            )
-            SELECT EXTRACT(HOUR FROM received_at)::int AS hour, COUNT(*) AS piece_count
-            FROM pieces
-            WHERE device_mac IN (SELECT device_mac FROM org_devices)
-              AND received_at::date = CURRENT_DATE
-            GROUP BY hour
-            ORDER BY hour
-        '''), {"user_id": user_id}).fetchall()
-        return [{"hour": int(r.hour), "piece_count": int(r.piece_count)} for r in rows]
-
-
-def move_station(line_id: int, station_id: int, direction: str, user_id: int) -> bool:
+def move_station(line_id: int, station_id: int, direction: str, org_id: int) -> bool:
     """Swap this station with its neighbour in the given direction ("up" | "down")."""
     if direction not in ("up", "down"):
         return False
     with engine.begin() as conn:
-        # Verify org
         this_row = conn.execute(text('''
             SELECT ls.id, ls.station_index
             FROM line_stations ls
             JOIN lines l ON l.id = ls.line_id
-            WHERE ls.id = :station_id AND ls.line_id = :line_id
-              AND l.organization = (SELECT organization FROM users WHERE id = :user_id)
-        '''), {"station_id": station_id, "line_id": line_id, "user_id": user_id}).fetchone()
+            WHERE ls.id = :station_id AND ls.line_id = :line_id AND l.org_id = :org_id
+        '''), {"station_id": station_id, "line_id": line_id, "org_id": org_id}).fetchone()
         if this_row is None:
             return False
 
@@ -895,9 +997,9 @@ def move_station(line_id: int, station_id: int, direction: str, user_id: int) ->
             WHERE line_id = :line_id AND station_index = :idx
         '''), {"line_id": line_id, "idx": this_row.station_index + offset}).fetchone()
         if neighbour is None:
-            return False   # already at the end
+            return False
 
-        # Swap using a temporary out-of-range index to sidestep the UNIQUE constraint.
+        # Swap via a temporary out-of-range index to sidestep UNIQUE(line_id, station_index).
         conn.execute(text('UPDATE line_stations SET station_index = -1 WHERE id = :id'),
                      {"id": this_row.id})
         conn.execute(text('UPDATE line_stations SET station_index = :idx WHERE id = :id'),
