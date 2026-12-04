@@ -1,6 +1,11 @@
 -- DESTRUCTIVE: drops every Stitch Intelligence table and all data in them.
--- Use only while the database holds test data (R&D phase), then load init_schema.sql:
+-- Use only while the database holds test data (R&D phase).
 --
+-- Neon: run this as the table owner (stitch_migrator, or neondb_owner for tables built
+-- before migrations), then re-run the "DB migrations" workflow (or `dbmate up`), which
+-- applies sql/migrations/ from 001 onwards.
+--
+-- Local Docker DB without dbmate:
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/maintenance/reset_schema.sql -f sql/init_schema.sql
 --
 -- Kept in sql/maintenance/ (not sql/) so the local Postgres container, which runs every
@@ -20,4 +25,5 @@ DROP TABLE IF EXISTS invitations         CASCADE;
 DROP TABLE IF EXISTS refresh_tokens      CASCADE;
 DROP TABLE IF EXISTS users               CASCADE;
 DROP TABLE IF EXISTS organizations       CASCADE;
+DROP TABLE IF EXISTS schema_migrations   CASCADE;  -- dbmate's applied-migrations ledger
 COMMIT;
