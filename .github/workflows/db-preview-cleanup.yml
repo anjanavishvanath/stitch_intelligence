@@ -1,0 +1,25 @@
+# Deletes the Neon preview branch made by db-migrations.yml when its PR is merged or closed.
+ 
+name: DB preview cleanup
+ 
+on:
+  pull_request:
+    types: [closed]
+ 
+permissions:
+  contents: read
+ 
+jobs:
+  delete-preview-branch:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete Neon branch preview/pr-${{ github.event.pull_request.number }}
+        continue-on-error: true # PRs that never touched sql/ have no branch
+        uses: neondatabase/delete-branch-action@v3
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          branch: preview/pr-${{ github.event.pull_request.number }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+ 
