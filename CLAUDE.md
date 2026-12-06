@@ -25,8 +25,11 @@ Everything runs on **Fly.io** as three separate apps sharing a region:
 `machines`, `devices`, `lines`, `line_stations`, `pieces`. No TimescaleDB — plain
 Postgres. Every org-owned table carries `org_id` (FK to `organizations`). Pieces are
 indexed on `(org_id | device_mac | machine_id | line_id, received_at DESC)`, with FK
-`ON DELETE SET NULL` for the machine/line snapshots. No migrations folder yet: while in
-R&D the schema is rebuilt with `sql/maintenance/reset_schema.sql` + `init_schema.sql`.
+`ON DELETE SET NULL` for the machine/line snapshots. Neon is changed **only** by dbmate
+migrations in `sql/migrations/`, applied by GitHub Actions (see "Database migrations").
+`sql/init_schema.sql` is the full-schema snapshot for local Docker, kept equal to the
+migrations by CI. Roles: `stitch_migrator` owns the tables and runs migrations;
+`stitch_app` (backend + ingestor) may only SELECT/INSERT/UPDATE/DELETE.
 
 **MQTT auth:** per-device username (MAC) + password issued at activation,
 stored in Mosquitto's `dynamic-security.json` on a persistent volume.
@@ -36,6 +39,9 @@ Topic namespace: `stitch/device/<MAC>/pieces`.
 
 ```
 Stitch_Intelligence/
+├── .github/workflows/
+│   ├── db-migrations.yml           # check (throwaway PG) → preview (Neon branch per PR) / migrate (Neon prod on main)
+│   └── db-preview-cleanup.yml      # deletes the PR's Neon branch on close
 ├── backend/
 │   ├── main.py                     # Flask entry, routes, CORS
 │   ├── mqtt_ingestor.py            # Separate process; subscribes `#`, snapshots machine_id/line_id into pieces at ingest
@@ -77,7 +83,8 @@ Stitch_Intelligence/
 │   │   └── main/hardware_config.h  # PCB pinout — single source of truth
 │   └── pulse_test/                 # Isolated PCNT pulse-counter for bench debugging
 └── sql/
-    ├── init_schema.sql
+    ├── migrations/                 # dbmate migrations, NNN_name.sql — the only way Neon changes
+    ├── init_schema.sql             # full-schema snapshot for local Docker; must match migrations (CI-checked)
     └── maintenance/reset_schema.sql  # DESTRUCTIVE: drop all tables (R&D only)
 ```
 
@@ -224,7 +231,40 @@ python mqtt_ingestor.py
 python scripts/create_platform_admin.py --email you@example.com --username you   # once per DB
 ```
 
-**Database reset (R&D only, destroys all data):**
+**Database migrations (dbmate v2.38, plain SQL):**
+
+A schema change is one PR with two edits: a new `sql/migrations/NNN_name.sql`
+(`-- migrate:up` / `-- migrate:down` sections, each run in one transaction) and the same
+change in `sql/init_schema.sql` (new columns go at the END of the `CREATE TABLE`). Never
+edit a migration that has run on production; add a new one.
+
+- PR → `check` migrates a throwaway Postgres, tests rollback of the newest migration and
+  diffs the result against `init_schema.sql`; `preview` migrates a fresh Neon branch
+  `preview/pr-<n>` copied from production (deleted when the PR closes).
+- Push to `main` → `migrate` runs `dbmate up` on Neon production (environment `production`).
+- **Deploy order:** wait for `migrate` to be green, *then* `fly deploy -c backend/fly.toml`.
+  Migrations run before new code, so each must work with the backend already running
+  (expand/contract: add nullable columns/new tables first, drop old ones in a later release).
+
+```bash
+# local / manual (dbmate binary from github.com/amacneil/dbmate/releases)
+export DBMATE_MIGRATIONS_DIR=sql/migrations DBMATE_NO_DUMP_SCHEMA=true
+export DATABASE_URL="postgres://stitch_user:stitch_pass@localhost:5432/stitch_db?sslmode=disable"
+dbmate new add_operators   # creates sql/migrations/<timestamp>_add_operators.sql; rename to NNN_
+dbmate status
+dbmate up
+dbmate rollback            # newest migration only; never on production
+```
+
+Setup (once): GitHub environment `production` with secret `DATABASE_URL`
+(stitch_migrator, **direct** host without `-pooler`, `sslmode=require`, no
+`channel_binding`); repo secret `NEON_API_KEY`; repo variables `NEON_PROJECT_ID` and
+optionally `NEON_PARENT_BRANCH` / `NEON_DATABASE` (default `neondb`). Keep `PG_MAJOR`
+in the workflow equal to Neon's Postgres version.
+
+**Database reset (R&D only, destroys all data):** run
+`sql/maintenance/reset_schema.sql` on Neon as the table owner, then re-run the
+"DB migrations" workflow (Actions → Run workflow). Local Docker DB:
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/maintenance/reset_schema.sql -f sql/init_schema.sql
 ```
@@ -252,7 +292,8 @@ fly machine start <id>
 **Backend `.env`:**
 - `JWT_SECRET_KEY` (min 32 bytes)
 - `JWT_ACCESS_EXPIRES_SEC`, `JWT_REFRESH_EXPIRES_SEC`
-- `DATABASE_URL` (Neon Postgres connection string, `sslmode=require`)
+- `DATABASE_URL` (Neon, role `stitch_app`, pooled `-pooler` host is fine, `sslmode=require`).
+  The migration role's URL lives only in GitHub, never on Fly.
 - `SLPT_EXPIRY_MINUTES` (default 10)
 - `MQTT_BROKER_URL` (public broker address handed to devices at activation)
 - `MQTT_BROKER`, `MQTT_PORT`, `MQTT_TOPIC`, `MQTT_USER`, `MQTT_PASSWORD` (ingestor)
@@ -288,6 +329,8 @@ production.
   `.app-nav__link`).
 - Charts are **inline SVG** when possible (hourly throughput on the
   dashboard), not a charting library.
+- Schema changes only through `sql/migrations/` + matching `init_schema.sql`; never in
+  the Neon SQL editor.
 - All DB queries go through `db_helpers.py` (API and ingestor). No raw SQL in route
   handlers. Every function on org data takes `org_id`.
 - Backend route handlers in `device_helpers.py` / `auth_helpers.py`; thin

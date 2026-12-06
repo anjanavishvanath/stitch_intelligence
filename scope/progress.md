@@ -84,6 +84,17 @@ optional and strictly deferred until the analytics core is proven).
 - 🔭 Email delivery for invites (today the inviter copies the link).
 - 🔭 Platform-admin tool to release a squatted MAC (a MAC activated by the wrong org).
 
+## Infra — Automated schema migrations 🚧
+
+- 🚧 dbmate migrations in `sql/migrations/` (`001_init.sql` = schema after Phase 3.5),
+  applied by GitHub Actions: throwaway-Postgres check + `init_schema.sql` drift check
+  on every PR, a Neon preview branch per PR, `dbmate up` on Neon production on push to
+  main. Replaces pasting SQL into the Neon editor.
+- 🚧 Least-privilege roles: `stitch_migrator` owns tables (GitHub only),
+  `stitch_app` (Fly backend + ingestor) can only read/write rows.
+- Flip to ✅ once a PR has migrated a preview branch and main has migrated production.
+- 🔭 Run `fly deploy` for the backend from the same workflow after `migrate` succeeds.
+
 ## Phase 3.4 — Operators + NFC attribution ⏭️ NEXT
 
 **Goal:** every piece in the DB carries an `operator_id`, so we can slice

@@ -1,0 +1,158 @@
+# Database migrations for Neon, using dbmate with plain SQL files in sql/migrations/.
+#
+#   check    PRs + pushes: migrate an empty throwaway Postgres, test rollback of the newest
+#            migration, and fail if sql/init_schema.sql has drifted from the migrations.
+#   preview  PRs: fresh Neon branch "preview/pr-<n>" (copy of production), migrate it.
+#   migrate  push to main / manual run: migrate Neon production (environment "production").
+#
+# Deploy order: this workflow must be green on main BEFORE `fly deploy -c backend/fly.toml`.
+# Setup (secrets, Neon roles): see CLAUDE.md "Database migrations".
+
+name: DB migrations
+
+on:
+  pull_request:
+    paths:
+      - "sql/**"
+      - ".github/workflows/db-migrations.yml"
+  push:
+    branches: [main]
+    paths:
+      - "sql/**"
+      - ".github/workflows/db-migrations.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DBMATE_VERSION: "2.38.2"
+  DBMATE_SHA256: "4c6059e4e52558605d39e8c8075f3b15f96cac293043c0c71bb464d8950f235c" # dbmate-linux-amd64
+  PG_MAJOR: "16" # Checked with SELECT version(); in SQL editor of Neon: PostgreSQL 16.16 (96fad2e) 
+  DBMATE_MIGRATIONS_DIR: sql/migrations
+  DBMATE_NO_DUMP_SCHEMA: "true"
+  DBMATE_WAIT: "true" # Neon computes can be suspended; wait for them to wake
+  DBMATE_WAIT_TIMEOUT: "90s"
+  DBMATE_MIGRATION_LOCK: "true"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dbmate
+        run: |
+          curl -fsSL -o dbmate "https://github.com/amacneil/dbmate/releases/download/v${DBMATE_VERSION}/dbmate-linux-amd64"
+          echo "${DBMATE_SHA256}  dbmate" | sha256sum -c -
+          sudo install -m 0755 dbmate /usr/local/bin/dbmate && rm dbmate
+
+      - name: Start throwaway Postgres ${{ env.PG_MAJOR }}
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=ci "postgres:${PG_MAJOR}"
+          for i in $(seq 1 30); do docker exec pg pg_isready -U postgres && break; sleep 1; done
+          docker exec pg createdb -U postgres from_migrations
+          docker exec pg createdb -U postgres from_snapshot
+
+      - name: Apply all migrations to an empty database
+        env:
+          DATABASE_URL: postgres://postgres:ci@localhost:5432/from_migrations?sslmode=disable
+        run: dbmate up
+
+      - name: Roll back the newest migration and re-apply it
+        env:
+          DATABASE_URL: postgres://postgres:ci@localhost:5432/from_migrations?sslmode=disable
+        run: |
+          dbmate rollback
+          dbmate up
+          dbmate status
+
+      - name: Check init_schema.sql matches the migrations
+        run: |
+          docker exec -i pg psql -U postgres -d from_snapshot -v ON_ERROR_STOP=1 -q < sql/init_schema.sql
+          dump() {
+            # \restrict / \unrestrict lines carry a random key (pg_dump 17.6+), so drop them.
+            docker exec pg pg_dump -U postgres --schema-only --no-owner --no-privileges \
+              --exclude-table=schema_migrations "$1" | grep -v -E '^\\(un)?restrict ' | grep -v '^--'
+          }
+          dump from_migrations > migrations.sql
+          dump from_snapshot   > snapshot.sql
+          if ! diff -u snapshot.sql migrations.sql; then
+            echo "::error file=sql/init_schema.sql::init_schema.sql differs from sql/migrations/ (diff above: '-' is init_schema.sql, '+' is migrations). Update init_schema.sql in this PR."
+            exit 1
+          fi
+          echo "init_schema.sql matches the migrations."
+
+  preview:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: neon-preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dbmate
+        run: |
+          curl -fsSL -o dbmate "https://github.com/amacneil/dbmate/releases/download/v${DBMATE_VERSION}/dbmate-linux-amd64"
+          echo "${DBMATE_SHA256}  dbmate" | sha256sum -c -
+          sudo install -m 0755 dbmate /usr/local/bin/dbmate && rm dbmate
+
+      # Start every run from a fresh copy of production, so an edited migration is re-tested
+      # instead of being skipped as "already applied" on the old preview branch.
+      - name: Drop previous preview branch
+        continue-on-error: true
+        uses: neondatabase/delete-branch-action@v3
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          branch: preview/pr-${{ github.event.pull_request.number }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+
+      - name: Create preview branch from production
+        id: branch
+        uses: neondatabase/create-branch-action@v6
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          branch_name: preview/pr-${{ github.event.pull_request.number }}
+          parent_branch: ${{ vars.NEON_PARENT_BRANCH }}
+          database: ${{ vars.NEON_DATABASE || 'neondb' }}
+          role: stitch_migrator
+          api_key: ${{ secrets.NEON_API_KEY }}
+
+      - name: Migrate preview branch
+        env:
+          DATABASE_URL: ${{ steps.branch.outputs.db_url }} # direct (non-pooled) host
+        run: |
+          dbmate status || true
+          dbmate up
+          dbmate status
+
+  migrate:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    concurrency:
+      group: neon-production-migrate
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dbmate
+        run: |
+          curl -fsSL -o dbmate "https://github.com/amacneil/dbmate/releases/download/v${DBMATE_VERSION}/dbmate-linux-amd64"
+          echo "${DBMATE_SHA256}  dbmate" | sha256sum -c -
+          sudo install -m 0755 dbmate /usr/local/bin/dbmate && rm dbmate
+
+      - name: Migrate Neon production
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }} # stitch_migrator, direct host (no -pooler)
+        run: |
+          if [ -z "$DATABASE_URL" ]; then echo "::error::DATABASE_URL secret missing in the production environment"; exit 1; fi
+          dbmate status || true
+          dbmate up
+          dbmate status

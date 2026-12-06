@@ -5,6 +5,13 @@
 -- See CLAUDE.md "Org scoping" for the rules.
 --
 -- NOTE: TimescaleDB extension removed for Neon compatibility.
+--
+-- SNAPSHOT, NOT THE SOURCE OF TRUTH FOR NEON. Neon is changed only by the dbmate
+-- migrations in sql/migrations/, run by GitHub Actions (.github/workflows/db-migrations.yml).
+-- This file is the full current schema, loaded by local Docker Compose on first start.
+-- Update it in the same PR as every migration. CI rebuilds the schema both ways and fails
+-- if they differ, so add new columns at the END of their CREATE TABLE here, where
+-- ALTER TABLE ... ADD COLUMN puts them.
 
 
 -- ============================================================
