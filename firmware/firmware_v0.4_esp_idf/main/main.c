@@ -85,6 +85,10 @@
 #define MAX_SEGMENTS              32
 #define EVENT_QUEUE_LEN           128
 
+/* Operator auto-logout: nobody logged in after this long without a stitch, so the
+ * next shift's pieces don't go to whoever tapped last. Never fires mid-piece. */
+#define OPERATOR_IDLE_LOGOUT_MS   (30u * 60u * 1000u)   /* 30 min */
+
 /* PCNT tunables for the stitch pulse.
  *   GLITCH_NS: any pulse shorter than this is dropped in hardware.
  *              1 µs kills EMI/ringing but keeps every real stitch (a stitch
@@ -541,6 +545,9 @@ static uint32_t trim_start_ms              = 0;
 static uint32_t last_piece_completed_at_ms = 0;
 static uint32_t piece_seq                  = 0;
 static uint32_t total_stitch_count         = 0;
+/* Operator latched when the piece STARTS: a badge swap or logout mid-piece doesn't
+ * move the piece to someone else. "" = nobody logged in at piece start. */
+static char     piece_operator[OPERATOR_UID_MAX] = {0};
 
 
 /* ============================================================
@@ -597,6 +604,11 @@ static void emit_piece(uint32_t complete_ms, bool completed)
     cJSON_AddNumberToObject(doc, "trim_and_wipe_time_ms",
         (trim_start_ms > 0) ? (complete_ms - trim_start_ms) : 0);
     cJSON_AddStringToObject(doc, "status",                completed ? "COMPLETED" : "ABANDONED");
+    /* Optional key (Phase 3.4): omitted when nobody was logged in, so the JSON is
+     * then identical to what pre-3.4 firmware sends. */
+    if (piece_operator[0] != '\0') {
+        cJSON_AddStringToObject(doc, "operator_uid",      piece_operator);
+    }
 
     /* Publish to shared state for the UI/LED to pick up. */
     state_note_piece_complete(piece_seq,
@@ -639,6 +651,7 @@ static void emit_piece(uint32_t complete_ms, bool completed)
     trim_start_ms              = 0;
     seg_count                  = 0;
     total_stitch_count         = 0;
+    piece_operator[0]          = '\0';
 }
 
 
@@ -655,6 +668,7 @@ static void handle_stitch_batch(uint32_t delta, uint32_t t)
         piece_start_ms     = t;
         seg_count          = 0;
         total_stitch_count = 0;
+        state_get_operator(piece_operator, sizeof(piece_operator));
         open_segment(SEG_STITCH, t);
         state_set_device(DEV_ST_SEWING);
         ESP_LOGI(TAG, "piece #%lu started", (unsigned long)(piece_seq + 1));
@@ -729,6 +743,9 @@ static void check_timeouts(uint32_t now)
         emit_piece(now, /*completed=*/false);
         state = ST_IDLE;
         state_set_device(DEV_ST_IDLE);
+    }
+    if (state == ST_IDLE) {
+        state_operator_idle_logout(last_stitch_ms, now, OPERATOR_IDLE_LOGOUT_MS);
     }
 }
 

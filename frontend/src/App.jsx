@@ -26,6 +26,7 @@ export default function App() {
                 <NavLink to="/dashboard"       className={navClass}>Dashboard</NavLink>
                 <NavLink to="/lines"           className={navClass}>Lines</NavLink>
                 <NavLink to="/machines"        className={navClass}>Machines</NavLink>
+                <NavLink to="/operators"       className={navClass}>Operators</NavLink>
                 <NavLink to="/sensor_registry" className={navClass}>Sensors</NavLink>
                 {isOrgAdmin(user) && <NavLink to="/team" className={navClass}>Team</NavLink>}
               </>

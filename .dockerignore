@@ -1,0 +1,46 @@
+# Keep build contexts tiny. This file is read by Fly / Docker / Depot
+# before anything is uploaded to the builder.
+
+# Giant trees that no Docker image needs
+firmware/
+frontend/node_modules/
+frontend/dist/
+pgdata/
+scope/
+mosquitto/data/
+mosquitto/log/
+
+# Local DB / artifacts
+*.db
+*.sqlite
+*.sqlite3
+backend/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Env + secrets (never ship these)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editor / OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# VCS
+.git/
+.gitignore
+.github/
+
+# Docs-only directories (safe to exclude from images)
+*.md
+!backend/README.md
+!frontend/README.md
+
+# Local compose scratch
+docker-compose.override.yml

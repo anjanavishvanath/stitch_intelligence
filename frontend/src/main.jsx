@@ -11,6 +11,8 @@ import MachinesPage from './pages/MachinesPage';
 import LinesPage from './pages/LinesPage';
 import LineDetail from './pages/LineDetail';
 import TeamPage from './pages/TeamPage';
+import OperatorsPage from './pages/OperatorsPage';
+import OperatorDetail from './pages/OperatorDetail';
 import OrgsPage from './pages/OrgsPage';
 import ProtectedRoute from './components/ProtectedRoute';
 
@@ -28,6 +30,8 @@ createRoot(document.getElementById('root')).render(
             <Route path='/lines' element={<LinesPage />} />
             <Route path='/lines/:id' element={<LineDetail />} />
             <Route path='/sensor_registry' element={<SensorsPage />} />
+            <Route path='/operators' element={<OperatorsPage />} />
+            <Route path='/operators/:id' element={<OperatorDetail />} />
           </Route>
           <Route element={<ProtectedRoute scope="org" roles={['admin']} />}>
             <Route path='/team' element={<TeamPage />} />

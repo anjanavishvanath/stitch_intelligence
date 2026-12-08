@@ -21,6 +21,10 @@ from utilities.device_helpers import (
     list_lines, create_line_route, get_line_route, update_line_route,
     delete_line_route, add_station_route, remove_station_route, move_station_route,
 )
+from utilities.operator_helpers import (
+    list_operators_route, create_operator_route, get_operator_route,
+    update_operator_route, unknown_badges_route,
+)
 
 load_dotenv()
 
@@ -33,7 +37,7 @@ CORS(app, resources={r"/api/*": {"origins": _allowed_origins}}, supports_credent
 
 # Role policy (org members):
 #   viewer     - read everything in their org
-#   supervisor - viewer + create/edit machines, lines, stations, pairing
+#   supervisor - viewer + create/edit machines, lines, stations, pairing, operators
 #   admin      - supervisor + device provisioning + team (invites, users)
 ANY_ROLE = None
 EDITORS = ("admin", "supervisor")
@@ -214,6 +218,35 @@ def remove_station_route_endpoint(line_id, station_id):
 def move_station_route_endpoint(line_id, station_id):
     return move_station_route(line_id, station_id)
 
+
+
+# --- OPERATORS (Phase 3.4) -------------------------------------------------
+# No DELETE: operators are deactivated (PATCH active=false) so past pieces keep them.
+@app.route('/api/operators', methods=['GET'])
+@org_required(ANY_ROLE)
+def list_operators_endpoint():
+    return list_operators_route()
+
+@app.route('/api/operators', methods=['POST'])
+@org_required(EDITORS)
+def create_operator_endpoint():
+    return create_operator_route()
+
+# Registered before /<int:operator_id>; the int converter keeps the two apart anyway.
+@app.route('/api/operators/unknown-badges', methods=['GET'])
+@org_required(EDITORS)
+def unknown_badges_endpoint():
+    return unknown_badges_route()
+
+@app.route('/api/operators/<int:operator_id>', methods=['GET'])
+@org_required(ANY_ROLE)
+def get_operator_endpoint(operator_id):
+    return get_operator_route(operator_id)
+
+@app.route('/api/operators/<int:operator_id>', methods=['PATCH'])
+@org_required(EDITORS)
+def update_operator_endpoint(operator_id):
+    return update_operator_route(operator_id)
 
 if __name__ == '__main__':
     app.run(host="0.0.0.0", port=5000)

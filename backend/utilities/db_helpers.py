@@ -14,6 +14,8 @@ import os
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
+from .badge_uid import normalize_badge_uid
+
 DATABASE_URL = str(os.getenv("DATABASE_URL"))
 
 engine = create_engine(DATABASE_URL, echo=False, future=True, pool_pre_ping=True)
@@ -28,6 +30,10 @@ DAY_START_SQL = """(
 ORG_TZ_SQL = "(SELECT timezone FROM organizations WHERE id = :org_id)"
 
 ROLES = ("admin", "supervisor", "viewer")
+
+# A machine's "current operator" is the operator of its latest piece if that piece arrived
+# within this many minutes (matches the firmware's idle auto-logout).
+CURRENT_OPERATOR_WINDOW_MIN = 30
 
 
 def _iso(ts):
@@ -393,19 +399,22 @@ def get_devices_with_pieces_for_org(org_id: int) -> list:
                 lp.adjustment_count       AS latest_adjustment_count,
                 lp.trim_and_wipe_time_ms  AS latest_trim_wipe_ms,
                 lp.status                 AS latest_status,
-                lp.received_at            AS latest_received_at
+                lp.received_at            AS latest_received_at,
+                lp.operator_id            AS latest_operator_id,
+                lpo.name                  AS latest_operator_name
             FROM devices d
             LEFT JOIN machines m ON m.id = d.machine_id
             LEFT JOIN piece_rollup pr ON pr.device_mac = d.device_mac
             LEFT JOIN LATERAL (
                 SELECT piece_seq, total_cycle_time_ms, total_stitching_ms,
                        total_adjustment_ms, adjustment_count, trim_and_wipe_time_ms,
-                       status, received_at
+                       status, received_at, operator_id
                 FROM pieces
                 WHERE device_mac = d.device_mac AND org_id = :org_id
                 ORDER BY received_at DESC
                 LIMIT 1
             ) lp ON TRUE
+            LEFT JOIN operators lpo ON lpo.id = lp.operator_id AND lpo.org_id = :org_id
             WHERE d.org_id = :org_id
             ORDER BY d.created_at DESC
         '''), {"org_id": org_id}).fetchall()
@@ -440,6 +449,8 @@ def get_devices_with_pieces_for_org(org_id: int) -> list:
                 "trim_and_wipe_time_ms": r.latest_trim_wipe_ms,
                 "status":                r.latest_status,
                 "received_at":           _iso(r.latest_received_at),
+                "operator_id":           r.latest_operator_id,
+                "operator_name":         r.latest_operator_name,
             } if r.latest_received_at else None,
         })
     return devices
@@ -460,14 +471,16 @@ def get_pieces_for_device(org_id: int, device_mac: str, limit: int = 20) -> list
     """Last `limit` pieces for a device in this org, oldest-first (chart-friendly)."""
     with engine.connect() as conn:
         result = conn.execute(text('''
-            SELECT piece_seq, piece_started_at_ms, piece_completed_at_ms,
-                   idle_before_ms, total_cycle_time_ms, total_stitching_ms,
-                   total_adjustment_ms, total_stitches, avg_stitch_hz,
-                   adjustment_count, trim_and_wipe_time_ms, status,
-                   segments, received_at
-            FROM pieces
-            WHERE device_mac = :device_mac AND org_id = :org_id
-            ORDER BY received_at DESC
+            SELECT p.piece_seq, p.piece_started_at_ms, p.piece_completed_at_ms,
+                   p.idle_before_ms, p.total_cycle_time_ms, p.total_stitching_ms,
+                   p.total_adjustment_ms, p.total_stitches, p.avg_stitch_hz,
+                   p.adjustment_count, p.trim_and_wipe_time_ms, p.status,
+                   p.segments, p.received_at,
+                   p.operator_id, p.operator_badge_uid, o.name AS operator_name
+            FROM pieces p
+            LEFT JOIN operators o ON o.id = p.operator_id AND o.org_id = :org_id
+            WHERE p.device_mac = :device_mac AND p.org_id = :org_id
+            ORDER BY p.received_at DESC
             LIMIT :limit
         '''), {"device_mac": device_mac, "org_id": org_id, "limit": limit}).fetchall()
     rows = list(reversed(result))
@@ -486,6 +499,9 @@ def get_pieces_for_device(org_id: int, device_mac: str, limit: int = 20) -> list
         "status":                r.status,
         "segments":              r.segments,
         "received_at":           _iso(r.received_at),
+        "operator_id":           r.operator_id,
+        "operator_name":         r.operator_name,
+        "operator_badge_uid":    r.operator_badge_uid,
     } for r in rows]
 
 
@@ -550,7 +566,11 @@ def get_org_hourly_throughput(org_id: int) -> list:
 # Ingest (called by mqtt_ingestor.py)
 # ============================================================
 def insert_piece(device_mac: str, p: dict) -> bool:
-    """Insert one piece, snapshotting org_id, machine_id and line_id from the device's current state.
+    """Insert one piece, snapshotting org_id, machine_id, line_id and operator_id at ingest.
+
+    operator_id is the ACTIVE operator in the device's own org holding the piece's badge
+    (`operator_uid`, optional - older firmware never sends it). The raw badge is kept in
+    operator_badge_uid even when no operator holds it, so unknown badges can be registered later.
 
     Returns False (nothing inserted) if the MAC has no devices row - e.g. a device that was
     removed, or a client publishing under a MAC nobody activated.
@@ -564,7 +584,8 @@ def insert_piece(device_mac: str, p: dict) -> bool:
                 total_stitching_ms, total_adjustment_ms,
                 total_stitches, avg_stitch_hz,
                 adjustment_count, trim_and_wipe_time_ms,
-                status, segments
+                status, segments,
+                operator_id, operator_badge_uid
             )
             SELECT
                 d.org_id, d.device_mac, d.machine_id, ls.line_id, :piece_seq,
@@ -573,9 +594,12 @@ def insert_piece(device_mac: str, p: dict) -> bool:
                 :total_stitching_ms, :total_adjustment_ms,
                 :total_stitches, :avg_stitch_hz,
                 :adjustment_count, :trim_and_wipe_time_ms,
-                :status, CAST(:segments AS JSONB)
+                :status, CAST(:segments AS JSONB),
+                o.id, CAST(:badge_uid AS TEXT)
             FROM devices d
             LEFT JOIN line_stations ls ON ls.machine_id = d.machine_id
+            LEFT JOIN operators o
+                   ON o.org_id = d.org_id AND o.badge_uid = :badge_uid AND o.active
             WHERE d.device_mac = :device_mac
         '''), {
             "device_mac":            device_mac,
@@ -592,6 +616,7 @@ def insert_piece(device_mac: str, p: dict) -> bool:
             "trim_and_wipe_time_ms": p.get("trim_and_wipe_time_ms"),
             "status":                p.get("status"),
             "segments":              json.dumps(p.get("segments", [])),
+            "badge_uid":             normalize_badge_uid(p.get("operator_uid")),
         })
         return r.rowcount > 0
 
@@ -649,21 +674,27 @@ def get_machines_for_org(org_id: int) -> list:
                 lp.total_adjustment_ms   AS latest_adjustment_ms,
                 lp.adjustment_count      AS latest_adjustment_count,
                 lp.status                AS latest_status,
-                lp.received_at           AS latest_received_at
+                lp.received_at           AS latest_received_at,
+                lp.operator_id           AS latest_operator_id,
+                lpo.name                 AS latest_operator_name,
+                (lp.received_at > now() - make_interval(mins => :current_operator_mins))
+                                         AS latest_is_recent
             FROM machines m
             LEFT JOIN devices d ON d.machine_id = m.id
             LEFT JOIN piece_rollup pr ON pr.machine_id = m.id
             LEFT JOIN LATERAL (
                 SELECT piece_seq, total_cycle_time_ms, total_stitching_ms,
-                       total_adjustment_ms, adjustment_count, status, received_at
+                       total_adjustment_ms, adjustment_count, status, received_at,
+                       operator_id
                 FROM pieces
                 WHERE machine_id = m.id
                 ORDER BY received_at DESC
                 LIMIT 1
             ) lp ON TRUE
+            LEFT JOIN operators lpo ON lpo.id = lp.operator_id AND lpo.org_id = :org_id
             WHERE m.org_id = :org_id
             ORDER BY m.created_at DESC
-        '''), {"org_id": org_id}).fetchall()
+        '''), {"org_id": org_id, "current_operator_mins": CURRENT_OPERATOR_WINDOW_MIN}).fetchall()
 
     out = []
     for r in result:
@@ -696,7 +727,14 @@ def get_machines_for_org(org_id: int) -> list:
                 "adjustment_count":    r.latest_adjustment_count,
                 "status":              r.latest_status,
                 "received_at":         _iso(r.latest_received_at),
+                "operator_id":         r.latest_operator_id,
+                "operator_name":       r.latest_operator_name,
             } if r.latest_received_at else None,
+            # Operator of the latest piece, if it arrived recently enough to mean "at the machine now".
+            "current_operator": {
+                "id":   r.latest_operator_id,
+                "name": r.latest_operator_name,
+            } if (r.latest_operator_id and r.latest_is_recent) else None,
         })
     return out
 
@@ -1007,3 +1045,269 @@ def move_station(line_id: int, station_id: int, direction: str, org_id: int) -> 
         conn.execute(text('UPDATE line_stations SET station_index = :idx WHERE id = :id'),
                      {"idx": this_row.station_index + offset, "id": this_row.id})
         return True
+
+
+# ============================================================
+# Operators (Phase 3.4)
+# Badge lookups always happen inside one org: the same physical badge may exist in two orgs.
+# Operators are deactivated, never deleted, so past pieces keep their operator_id.
+# ============================================================
+OPERATOR_FIELDS = ("name", "employee_code", "badge_uid", "active")
+MAX_BACKFILL_DAYS = 30
+
+
+def _operator_row(r) -> dict:
+    return {
+        "id":            r.id,
+        "name":          r.name,
+        "employee_code": r.employee_code,
+        "badge_uid":     r.badge_uid,
+        "active":        r.active,
+        "created_at":    _iso(r.created_at),
+    }
+
+
+def get_active_badge_holder(conn, org_id: int, badge_uid: str, exclude_id: int | None = None):
+    """The active operator in this org holding `badge_uid`, or None."""
+    return conn.execute(text('''
+        SELECT id, name FROM operators
+        WHERE org_id = :org_id AND badge_uid = :badge_uid AND active
+          AND (CAST(:exclude_id AS INTEGER) IS NULL OR id <> :exclude_id)
+    '''), {"org_id": org_id, "badge_uid": badge_uid, "exclude_id": exclude_id}).fetchone()
+
+
+def _backfill_badge_pieces(conn, org_id: int, operator_id: int, badge_uid: str, days: int) -> int:
+    """Attribute this org's recent pieces from `badge_uid` that have no operator yet.
+
+    Only fills NULLs: a piece that already has an operator is never changed.
+    """
+    days = max(0, min(int(days), MAX_BACKFILL_DAYS))
+    if days == 0:
+        return 0
+    r = conn.execute(text('''
+        UPDATE pieces SET operator_id = :operator_id
+        WHERE org_id = :org_id
+          AND operator_id IS NULL
+          AND operator_badge_uid = :badge_uid
+          AND received_at >= now() - make_interval(days => :days)
+    '''), {"operator_id": operator_id, "org_id": org_id, "badge_uid": badge_uid, "days": days})
+    return r.rowcount
+
+
+def create_operator(org_id: int, user_id: int, name: str, employee_code: str | None,
+                    badge_uid: str | None, backfill_days: int = 0) -> tuple[str, dict]:
+    """Create an operator. Returns ("ok", operator) or ("badge_taken", {"holder": name})."""
+    try:
+        with engine.begin() as conn:
+            if badge_uid:
+                holder = get_active_badge_holder(conn, org_id, badge_uid)
+                if holder:
+                    return "badge_taken", {"holder": holder.name}
+            row = conn.execute(text('''
+                INSERT INTO operators (org_id, name, employee_code, badge_uid, created_by)
+                VALUES (:org_id, :name, :employee_code, :badge_uid, :user_id)
+                RETURNING id, name, employee_code, badge_uid, active, created_at
+            '''), {"org_id": org_id, "name": name, "employee_code": employee_code,
+                   "badge_uid": badge_uid, "user_id": user_id}).fetchone()
+            op = _operator_row(row)
+            op["backfilled_pieces"] = (
+                _backfill_badge_pieces(conn, org_id, row.id, badge_uid, backfill_days) if badge_uid else 0
+            )
+            return "ok", op
+    except IntegrityError:
+        # Lost a race with another request registering the same badge.
+        return "badge_taken", {"holder": None}
+
+
+def update_operator(org_id: int, operator_id: int, fields: dict,
+                    backfill_days: int = 0) -> tuple[str, dict | None]:
+    """PATCH an operator. Statuses: ok / not_found / no_fields / badge_taken."""
+    updates = {k: v for k, v in fields.items() if k in OPERATOR_FIELDS}
+    if not updates:
+        return "no_fields", None
+    # Column names come only from the OPERATOR_FIELDS whitelist; values are bound.
+    set_clause = ", ".join(f"{k} = :{k}" for k in updates)
+    try:
+        with engine.begin() as conn:
+            cur = conn.execute(text('''
+                SELECT badge_uid, active FROM operators
+                WHERE id = :id AND org_id = :org_id FOR UPDATE
+            '''), {"id": operator_id, "org_id": org_id}).fetchone()
+            if cur is None:
+                return "not_found", None
+            new_badge = updates.get("badge_uid", cur.badge_uid)
+            new_active = updates.get("active", cur.active)
+            if new_badge and new_active:
+                holder = get_active_badge_holder(conn, org_id, new_badge, exclude_id=operator_id)
+                if holder:
+                    return "badge_taken", {"holder": holder.name}
+            row = conn.execute(text(f'''
+                UPDATE operators SET {set_clause}
+                WHERE id = :id AND org_id = :org_id
+                RETURNING id, name, employee_code, badge_uid, active, created_at
+            '''), {**updates, "id": operator_id, "org_id": org_id}).fetchone()
+            op = _operator_row(row)
+            op["backfilled_pieces"] = (
+                _backfill_badge_pieces(conn, org_id, row.id, row.badge_uid, backfill_days)
+                if (row.badge_uid and row.active) else 0
+            )
+            return "ok", op
+    except IntegrityError:
+        return "badge_taken", {"holder": None}
+
+
+def get_operators_for_org(org_id: int) -> list:
+    """Every operator in the org with today's roll-up and where they last sewed."""
+    with engine.connect() as conn:
+        rows = conn.execute(text(f'''
+            WITH today AS (
+                SELECT operator_id,
+                       COUNT(*)                 AS pieces_today,
+                       AVG(total_cycle_time_ms) AS avg_cycle_time_ms,
+                       AVG(total_stitching_ms::float / NULLIF(total_cycle_time_ms, 0)) AS avg_stitching_ratio
+                FROM pieces
+                WHERE org_id = :org_id
+                  AND received_at >= {DAY_START_SQL}
+                  AND operator_id IS NOT NULL
+                GROUP BY operator_id
+            )
+            SELECT o.id, o.name, o.employee_code, o.badge_uid, o.active, o.created_at,
+                   t.pieces_today, t.avg_cycle_time_ms, t.avg_stitching_ratio,
+                   lp.received_at AS last_seen_at, lp.machine_id AS last_machine_id,
+                   m.name AS last_machine_name
+            FROM operators o
+            LEFT JOIN today t ON t.operator_id = o.id
+            LEFT JOIN LATERAL (
+                SELECT received_at, machine_id FROM pieces
+                WHERE operator_id = o.id AND org_id = :org_id
+                ORDER BY received_at DESC
+                LIMIT 1
+            ) lp ON TRUE
+            LEFT JOIN machines m ON m.id = lp.machine_id AND m.org_id = :org_id
+            WHERE o.org_id = :org_id
+            ORDER BY o.active DESC, o.name
+        '''), {"org_id": org_id}).fetchall()
+    out = []
+    for r in rows:
+        op = _operator_row(r)
+        op.update({
+            "pieces_today":        int(r.pieces_today or 0),
+            "avg_cycle_time_ms":   _f(r.avg_cycle_time_ms),
+            "avg_stitching_ratio": _f(r.avg_stitching_ratio),
+            "last_seen_at":        _iso(r.last_seen_at),
+            "last_machine":        {"id": r.last_machine_id, "name": r.last_machine_name}
+                                   if r.last_machine_id else None,
+        })
+        out.append(op)
+    return out
+
+
+def get_operator_for_org(operator_id: int, org_id: int) -> dict | None:
+    with engine.connect() as conn:
+        row = conn.execute(text('''
+            SELECT id, name, employee_code, badge_uid, active, created_at
+            FROM operators WHERE id = :id AND org_id = :org_id
+        '''), {"id": operator_id, "org_id": org_id}).fetchone()
+    return _operator_row(row) if row else None
+
+
+def get_operator_today(operator_id: int, org_id: int) -> dict:
+    """Today's numbers for one operator (org timezone): KPIs, hourly pieces, per-machine split.
+
+    Per machine, `others_avg_cycle_time_ms` is every other operator's average on the same machine
+    today - the fairest raw comparison until Phase 4 brings standard times.
+    """
+    params = {"operator_id": operator_id, "org_id": org_id}
+    with engine.connect() as conn:
+        k = conn.execute(text(f'''
+            SELECT COUNT(*)                        AS pieces,
+                   AVG(total_cycle_time_ms)        AS avg_cycle_time_ms,
+                   SUM(total_stitching_ms)         AS sum_stitching_ms,
+                   SUM(total_cycle_time_ms)        AS sum_cycle_ms,
+                   SUM(adjustment_count)           AS adjustments,
+                   MIN(received_at)                AS first_piece_at,
+                   MAX(received_at)                AS last_piece_at
+            FROM pieces
+            WHERE org_id = :org_id AND operator_id = :operator_id
+              AND received_at >= {DAY_START_SQL}
+        '''), params).fetchone()
+        hourly = conn.execute(text(f'''
+            SELECT EXTRACT(HOUR FROM received_at AT TIME ZONE {ORG_TZ_SQL})::int AS hour,
+                   COUNT(*) AS piece_count
+            FROM pieces
+            WHERE org_id = :org_id AND operator_id = :operator_id
+              AND received_at >= {DAY_START_SQL}
+            GROUP BY hour ORDER BY hour
+        '''), params).fetchall()
+        machines = conn.execute(text(f'''
+            WITH today AS (
+                SELECT machine_id, operator_id, total_cycle_time_ms
+                FROM pieces
+                WHERE org_id = :org_id AND received_at >= {DAY_START_SQL}
+                  AND machine_id IS NOT NULL
+            )
+            SELECT t.machine_id, m.name AS machine_name,
+                   COUNT(*) FILTER (WHERE t.operator_id = :operator_id)                      AS pieces,
+                   AVG(t.total_cycle_time_ms) FILTER (WHERE t.operator_id = :operator_id)    AS avg_cycle_time_ms,
+                   AVG(t.total_cycle_time_ms) FILTER (WHERE t.operator_id IS DISTINCT FROM :operator_id)
+                                                                                            AS others_avg_cycle_time_ms
+            FROM today t
+            JOIN machines m ON m.id = t.machine_id AND m.org_id = :org_id
+            GROUP BY t.machine_id, m.name
+            HAVING COUNT(*) FILTER (WHERE t.operator_id = :operator_id) > 0
+            ORDER BY pieces DESC
+        '''), params).fetchall()
+
+    pieces = int(k.pieces or 0)
+    cycle = int(k.sum_cycle_ms or 0)
+    span_h = ((k.last_piece_at - k.first_piece_at).total_seconds() / 3600.0
+              if pieces > 1 else None)
+    return {
+        "pieces_today":        pieces,
+        "avg_cycle_time_ms":   _f(k.avg_cycle_time_ms),
+        "stitching_ratio_pct": (int(k.sum_stitching_ms or 0) * 100.0 / cycle) if cycle > 0 else None,
+        "adjustments_today":   int(k.adjustments or 0),
+        "first_piece_at":      _iso(k.first_piece_at),
+        "last_piece_at":       _iso(k.last_piece_at),
+        # Between first and last piece today; None until there are 2 pieces or a few minutes of work.
+        "pieces_per_hour":     (pieces / span_h) if span_h and span_h >= 0.1 else None,
+        "hourly":   [{"hour": int(r.hour), "piece_count": int(r.piece_count)} for r in hourly],
+        "machines": [{
+            "machine_id":               r.machine_id,
+            "machine_name":             r.machine_name,
+            "pieces":                   int(r.pieces or 0),
+            "avg_cycle_time_ms":        _f(r.avg_cycle_time_ms),
+            "others_avg_cycle_time_ms": _f(r.others_avg_cycle_time_ms),
+        } for r in machines],
+    }
+
+
+def get_unknown_badges(org_id: int, days: int = 7) -> list:
+    """Badges seen on this org's pieces in the last `days` that no active operator holds."""
+    days = max(1, min(int(days), MAX_BACKFILL_DAYS))
+    with engine.connect() as conn:
+        rows = conn.execute(text('''
+            SELECT p.operator_badge_uid                                    AS badge_uid,
+                   COUNT(*)                                                AS piece_count,
+                   MAX(p.received_at)                                      AS last_seen_at,
+                   (ARRAY_AGG(m.name ORDER BY p.received_at DESC))[1]      AS last_machine_name
+            FROM pieces p
+            LEFT JOIN machines m ON m.id = p.machine_id AND m.org_id = :org_id
+            WHERE p.org_id = :org_id
+              AND p.received_at >= now() - make_interval(days => :days)
+              AND p.operator_id IS NULL
+              AND p.operator_badge_uid IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM operators o
+                  WHERE o.org_id = :org_id AND o.badge_uid = p.operator_badge_uid AND o.active
+              )
+            GROUP BY p.operator_badge_uid
+            ORDER BY last_seen_at DESC
+            LIMIT 100
+        '''), {"org_id": org_id, "days": days}).fetchall()
+    return [{
+        "badge_uid":         r.badge_uid,
+        "piece_count":       int(r.piece_count),
+        "last_seen_at":      _iso(r.last_seen_at),
+        "last_machine_name": r.last_machine_name,
+    } for r in rows]

@@ -152,6 +152,13 @@ function MachineCard({ machine, allDevices, expanded, onToggleExpand, onChanged 
                 )}
             </div>
 
+            <p className="text-sm" style={{ marginTop: "var(--space-2)" }}>
+                <span className="text-muted">Operator: </span>
+                {machine.current_operator
+                    ? <Link to={`/operators/${machine.current_operator.id}`} className="text-highlight">{machine.current_operator.name}</Link>
+                    : <span className="text-faint">none in the last 30 min</span>}
+            </p>
+
             {/* Today's rollup */}
             <div className="stat-grid">
                 <Stat label="Pieces today"    value={roll.pieces_today ?? 0} />

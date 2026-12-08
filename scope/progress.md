@@ -84,35 +84,46 @@ optional and strictly deferred until the analytics core is proven).
 - 🔭 Email delivery for invites (today the inviter copies the link).
 - 🔭 Platform-admin tool to release a squatted MAC (a MAC activated by the wrong org).
 
-## Infra — Automated schema migrations 🚧
+## Infra — Automated schema migrations ✅
 
-- 🚧 dbmate migrations in `sql/migrations/` (`001_init.sql` = schema after Phase 3.5),
+- ✅ dbmate migrations in `sql/migrations/` (`001_init.sql` = schema after Phase 3.5),
   applied by GitHub Actions: throwaway-Postgres check + `init_schema.sql` drift check
   on every PR, a Neon preview branch per PR, `dbmate up` on Neon production on push to
   main. Replaces pasting SQL into the Neon editor.
-- 🚧 Least-privilege roles: `stitch_migrator` owns tables (GitHub only),
+- ✅ Least-privilege roles: `stitch_migrator` owns tables (GitHub only),
   `stitch_app` (Fly backend + ingestor) can only read/write rows.
-- Flip to ✅ once a PR has migrated a preview branch and main has migrated production.
+- ✅ Live since 2026-12-07: production migrated by CI, Fly backend on `stitch_app`, platform
+  admin → org → invite → org-admin login verified end to end on Fly.
+- 🔭 Add a DB-free `/api/health` route before re-adding a Fly `http_service` check
+  (a check on a missing route 404s, marks machines unhealthy and stalls requests).
+- 🔭 Put `VITE_API_BASE_URL` in `frontend/fly.toml` `[build.args]` so frontend deploys
+  can't fall back to localhost.
 - 🔭 Run `fly deploy` for the backend from the same workflow after `migrate` succeeds.
 
-## Phase 3.4 — Operators + NFC attribution ⏭️ NEXT
+## Phase 3.4 — Operators + NFC attribution 🚧 code complete, deploying
 
 **Goal:** every piece in the DB carries an `operator_id`, so we can slice
 production by operator and compute per-operator efficiency.
 
-- ⏭️ **Firmware:** poll PN532 on a background task; on badge-read, store
-  `operator_uid` as current-operator state; include `operator_uid` field in
-  every outgoing piece JSON until a different badge taps (or a configured
-  timeout).
-- ⏭️ **Backend schema:** add `operators` table (`id`, `org_id` FK to
-  `organizations`, `name`, `badge_uid` unique per org, `active`). Add `operator_id` FK on `pieces` (nullable,
-  `ON DELETE SET NULL`). Ingestor snapshots `operator_id` via subquery on
-  `badge_uid`.
-- ⏭️ **Backend routes:** CRUD for operators under `/api/operators`,
-  org-scoped. Endpoint to list "unknown badge UIDs" seen in the last N days
-  so supervisors can register new operators from the dashboard.
-- ⏭️ **Frontend:** `OperatorsPage.jsx` — operator CRUD + badge
-  registration. LCD on the firmware shows the operator name on badge-read.
+Decided 2026-12-08: a badge tap logs in (replacing the previous operator); tapping the
+same badge again does nothing; logout is an LCD button; 30 min without stitching
+auto-logs out; the piece belongs to the operator logged in when it started.
+
+- 🚧 **Firmware:** PN532 tap detection (card appearing, 2 empty polls to clear), operator
+  state in `state.c`, LCD "LOG OUT" button, blue LED flash on tap, `operator_uid` latched
+  at piece start and omitted when nobody is logged in. Needs bench test.
+- 🚧 **DB:** migration `002_operators` — `operators` table (one active holder per badge
+  per org), `pieces.operator_id` (FK, SET NULL) + `pieces.operator_badge_uid`.
+- 🚧 **Ingestor:** snapshots `operator_id` from the badge within the device's org; invalid
+  UIDs stored as NULL, never drop the piece. Old firmware unaffected.
+- 🚧 **API:** `/api/operators` list/create/detail/PATCH (no delete, deactivate instead),
+  `/api/operators/unknown-badges`, back-fill on registration. Covered by `test_tenancy.py`.
+- 🚧 **Frontend:** `OperatorsPage.jsx` (roster, unknown badges → register),
+  `OperatorDetail.jsx` (today's KPIs, per-machine vs others, hourly chart), current
+  operator on Machines, operator on Sensors pieces.
+- 🔭 3.4b: operator **name** on the LCD (needs a backend → device MQTT topic + ACL).
+- 🔭 Operator sessions (login/logout events) for attended time — needed by Phase 4
+  efficiency (standard minutes ÷ attended minutes). New events topic + ACL.
 
 **Done when:** a piece arriving at the dashboard shows which operator sewed
 it, and the operators page can register / deactivate badges.

@@ -220,6 +220,7 @@ function MachineCard({ device, pieces }) {
             {latest ? (
                 <p className="text-xs text-faint" style={{ marginTop: "var(--space-3)" }}>
                     Last piece: {fmtMs(latest.total_cycle_time_ms)} · {latest.adjustment_count} adj · {latest.status}
+                    {" · "}{latest.operator_name ?? "no operator"}
                 </p>
             ) : (
                 <p className="text-xs text-faint" style={{ marginTop: "var(--space-3)" }}>
@@ -266,7 +267,8 @@ function PieceColumn({ piece }) {
         `Stitching: ${fmtMs(stitch)} (${stitchPct.toFixed(0)}%)\n` +
         `Adjusting: ${fmtMs(adjust)} (${adjustPct.toFixed(0)}%)\n` +
         `Trim+Wipe: ${fmtMs(trim)}\n` +
-        `Stitches: ${piece.total_stitches}`;
+        `Stitches: ${piece.total_stitches}\n` +
+        `Operator: ${piece.operator_name ?? (piece.operator_badge_uid ? `unknown badge ${piece.operator_badge_uid}` : "none")}`;
 
     return (
         <div className="piece-col" title={title}>

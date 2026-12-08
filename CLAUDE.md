@@ -22,10 +22,10 @@ Everything runs on **Fly.io** as three separate apps sharing a region:
 
 **Database:** Neon Postgres (managed). Tables (see `sql/init_schema.sql`):
 `organizations`, `users`, `invitations`, `refresh_tokens`, `provisioning_tokens`,
-`machines`, `devices`, `lines`, `line_stations`, `pieces`. No TimescaleDB — plain
+`machines`, `devices`, `lines`, `line_stations`, `operators`, `pieces`. No TimescaleDB — plain
 Postgres. Every org-owned table carries `org_id` (FK to `organizations`). Pieces are
-indexed on `(org_id | device_mac | machine_id | line_id, received_at DESC)`, with FK
-`ON DELETE SET NULL` for the machine/line snapshots. Neon is changed **only** by dbmate
+indexed on `(org_id | device_mac | machine_id | line_id | operator_id, received_at DESC)`,
+with FK `ON DELETE SET NULL` for the machine/line/operator snapshots. Neon is changed **only** by dbmate
 migrations in `sql/migrations/`, applied by GitHub Actions (see "Database migrations").
 `sql/init_schema.sql` is the full-schema snapshot for local Docker, kept equal to the
 migrations by CI. Roles: `stitch_migrator` owns the tables and runs migrations;
@@ -50,6 +50,8 @@ Stitch_Intelligence/
 │   │   ├── org_helpers.py          # Platform admin: orgs. Org admin: invites, users, roles
 │   │   ├── db_helpers.py           # All SQL (API + ingestor), every query scoped by org_id
 │   │   ├── device_helpers.py       # SLPT generation, activation, machine/line/station handlers
+│   │   ├── operator_helpers.py     # /api/operators handlers (CRUD, unknown badges, today's numbers)
+│   │   ├── badge_uid.py            # NFC badge UID normalising (shared by API + ingestor)
 │   │   └── broker_admin.py         # Mosquitto dynsec control client (createClient / setClientPassword)
 │   ├── scripts/
 │   │   └── create_platform_admin.py # One-off: create the platform admin (no HTTP route for this)
@@ -68,9 +70,11 @@ Stitch_Intelligence/
 │   │   │   ├── Dashboard.jsx       # KPI strip + line tiles + inline-SVG hourly throughput chart
 │   │   │   ├── LinesPage.jsx       # Line list
 │   │   │   ├── LineDetail.jsx      # Station strip with bottleneck highlight, add/remove/reorder
-│   │   │   ├── MachinesPage.jsx    # Machine CRUD + device pair/unpair with inline expand
+│   │   │   ├── MachinesPage.jsx    # Machine CRUD + device pair/unpair, current operator
+│   │   │   ├── OperatorsPage.jsx   # Operator roster, badge registration, unknown badges
+│   │   │   ├── OperatorDetail.jsx  # One operator: today's KPIs, per-machine comparison, hourly chart
 │   │   │   └── SensorsPage.jsx     # Device list + provisioning (admin only)
-│   │   ├── App.jsx                 # Top nav (Dashboard/Lines/Machines/Sensors)
+│   │   ├── App.jsx                 # Top nav (Dashboard/Lines/Machines/Operators/Sensors)
 │   │   └── App.css                 # Custom design system — no Tailwind
 │   ├── vite.config.js              # Rolldown bundler
 │   └── fly.toml
@@ -82,6 +86,8 @@ Stitch_Intelligence/
 │   ├── firmware_v0.4_esp_idf/      # Production firmware
 │   │   └── main/hardware_config.h  # PCB pinout — single source of truth
 │   └── pulse_test/                 # Isolated PCNT pulse-counter for bench debugging
+├── tools/
+│   └── device_simulator.py         # Publishes piece JSON like the firmware (--operator-uid for badges)
 └── sql/
     ├── migrations/                 # dbmate migrations, NNN_name.sql — the only way Neon changes
     ├── init_schema.sql             # full-schema snapshot for local Docker; must match migrations (CI-checked)
@@ -107,7 +113,11 @@ with `idf.py`. `main.c` boot sequence:
 
 - **TSC2007** touch controller
 - **TCA9534** GPIO expander (buttons + LEDs)
-- **PN532** NFC reader (planned: operator badge → attaches `operator_uid` to each piece)
+- **PN532** NFC reader: operator badge login. A card appearing on the reader is a tap;
+  it logs that badge in (replacing the previous operator). Tapping the logged-in badge
+  again does nothing. Logout = "LOG OUT" button on the LCD, or auto-logout after
+  `OPERATOR_IDLE_LOGOUT_MS` (30 min) without a stitch. Reboot = logged out. The operator
+  is latched when a piece starts and sent as `operator_uid` (uppercase hex, no separators).
 
 **Other peripherals:**
 
@@ -142,6 +152,7 @@ Piece JSON schema (published QoS 1 on `stitch/device/<MAC>/pieces`):
   "adjustment_count": 1,
   "trim_and_wipe_time_ms": 611,
   "status": "COMPLETED",
+  "operator_uid": "04A1B2C3",
   "segments": [
     {"segment_index": 1, "type": "stitch", "stitch_count": 320, "duration_ms": 5000, "avg_hz": 64.0},
     {"segment_index": 2, "type": "adjust", "duration_ms": 2000},
@@ -149,6 +160,11 @@ Piece JSON schema (published QoS 1 on `stitch/device/<MAC>/pieces`):
   ]
 }
 ```
+
+`operator_uid` (Phase 3.4) is optional: firmware omits it when nobody is logged in, and
+pre-3.4 firmware never sends it. The ingestor normalises it (strips spaces/colons,
+uppercases) and stores NULL for anything that isn't 4-10 bytes of hex, without dropping
+the piece.
 
 To force re-provisioning: set `DEBUG_FORCE_REACTIVATION 1`, flash once,
 flip back to 0.
@@ -194,6 +210,18 @@ snapshots `org_id`, `machine_id` and `line_id` into each piece from `devices` �
 `line_stations`, so historical data survives later pairing changes. Pieces from a
 MAC with no `devices` row are dropped.
 
+**Operators and badges (Phase 3.4).** `operators` (org_id, name, employee_code,
+badge_uid, active). One *active* holder per badge per org (partial unique index), so a
+deactivated operator's badge can be reissued and the same physical badge may exist in two
+orgs. At ingest `insert_piece` joins `operators` on the device's own org + badge + active
+and snapshots `operator_id`; the raw badge is kept in `pieces.operator_badge_uid` even when
+nobody holds it. `/api/operators`: list/detail for any role; create/PATCH and
+`/unknown-badges` (badges on unattributed pieces, last N days) for admin + supervisor.
+No DELETE: deactivate instead. Registering a badge can back-fill that org's pieces from it
+(`backfill_days`, max 30), only where `operator_id IS NULL`. A machine's "current operator"
+is the operator of its latest piece if it arrived within 30 min. Badge UIDs are not secret
+(clonable), so attribution is analytics, not proof of identity.
+
 **Lines and stations.** A `line` has an ordered list of `line_stations`,
 each referencing one machine. `line_stations` has `UNIQUE(machine_id)` so a
 machine belongs to at most one line. Bottleneck detection: the station with
@@ -202,7 +230,7 @@ response.
 
 **Org scoping.** Every query filters by `org_id` taken from the verified JWT
 (`current_org_id()`), never from the request body. Machines, lines, devices,
-provisioning tokens, invitations and pieces all carry `org_id`. "Today" is the
+operators, provisioning tokens, invitations and pieces all carry `org_id`. "Today" is the
 calendar day in `organizations.timezone`, written as `received_at >= <day start>`
 (index-friendly; never `received_at::date`).
 
@@ -317,7 +345,7 @@ is the frozen original proposal and should not be edited.
 
 Headline: Phase 3 complete (machines, dashboard, lines + bottleneck
 detection). PCNT-based stitch counting shipped. **Phase 3.4 Operators +
-NFC is next**, feeding the Phase 4 efficiency-analytics core (standard
+NFC is code-complete (migration 002) and being deployed/bench-tested**, feeding the Phase 4 efficiency-analytics core (standard
 times, operator/line efficiency, bottleneck trends). A maintenance module
 (Phase 5) is explicitly held until the analytics core is trusted in
 production.
@@ -339,7 +367,7 @@ production.
   where it matters (LVGL on core 1). ISRs are `IRAM_ATTR` and strictly
   deferred to tasks via queues.
 - Snapshot pattern: anything that could change later (pairing, line
-  assignment) is snapshotted onto the `pieces` row at ingest time, not
+  assignment, operator) is snapshotted onto the `pieces` row at ingest time, not
   joined live.
 - All times in firmware are **ms since boot** (`esp_timer_get_time()/1000`),
   not wall-clock. Backend converts to UTC on ingest using `NOW() AT TIME ZONE

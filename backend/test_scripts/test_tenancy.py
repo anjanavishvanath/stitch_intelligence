@@ -102,6 +102,69 @@ check("B cannot read A device pieces", c.get(f"/api/devices/{did}/pieces", heade
 check("A device pieces", len(c.get(f"/api/devices/{did}/pieces", headers=H(a)).json["pieces"]) == 1)
 mach = c.get("/api/machines", headers=H(a)).json["machines"]; check("machine rollup", mach[0]["rollup"]["pieces_today"] == 1)
 
+# operators + badges (Phase 3.4)
+MAC_B = "AA:BB:CC:DD:EE:02"
+pb = c.post("/api/devices/provision", headers=H(b), json={"enrollment_id": MAC_B})
+check("B activate own device", c.post("/api/devices/activate", json={"slpt": pb.json["slpt"], "mac": MAC_B}).status_code == 200)
+oa = c.post("/api/operators", headers=H(a), json={"name": "Alice", "employee_code": "E1", "badge_uid": "04:a1:b2:c3"})
+check("A create operator (badge normalised)", oa.status_code == 201 and oa.json["badge_uid"] == "04A1B2C3", oa.json)
+alice = oa.json["id"]
+check("bad badge refused", c.post("/api/operators", headers=H(a), json={"name": "X", "badge_uid": "ZZ12"}).status_code == 400)
+check("name required", c.post("/api/operators", headers=H(a), json={"badge_uid": "0411223344"}).status_code == 400)
+check("dup active badge in org refused", c.post("/api/operators", headers=H(a), json={"name": "Dup", "badge_uid": "04A1B2C3"}).status_code == 409)
+check("viewer can list operators", c.get("/api/operators", headers=H(v)).status_code == 200)
+check("viewer cannot create operator", c.post("/api/operators", headers=H(v), json={"name": "V"}).status_code == 403)
+check("viewer cannot list unknown badges", c.get("/api/operators/unknown-badges", headers=H(v)).status_code == 403)
+ob = c.post("/api/operators", headers=H(b), json={"name": "Bob", "badge_uid": "04A1B2C3"})
+check("same badge allowed in another org", ob.status_code == 201, ob.json)
+bob = ob.json["id"]
+check("B cannot read A operator", c.get(f"/api/operators/{alice}", headers=H(b)).status_code == 404)
+check("B cannot patch A operator", c.patch(f"/api/operators/{alice}", headers=H(b), json={"name": "pwn"}).status_code == 404)
+check("B list has only Bob", [o["name"] for o in c.get("/api/operators", headers=H(b)).json] == ["Bob"])
+
+def piece(seq, uid=None):
+    d = {"piece_seq": seq, "total_cycle_time_ms": 2000, "total_stitching_ms": 1500, "status": "COMPLETED", "segments": []}
+    if uid is not None: d["operator_uid"] = uid
+    return d
+check("A piece old spaced badge format", insert_piece(MAC, piece(10, "04 a1 b2 c3 ")))
+check("B piece same badge", insert_piece(MAC_B, piece(11, "04A1B2C3")))
+check("A piece unknown badge", insert_piece(MAC, piece(12, "0499AABB")))
+check("A piece invalid badge still stored", insert_piece(MAC, piece(13, "not-a-badge")))
+check("A piece no operator key", insert_piece(MAC, piece(14)))
+ap = {pp["piece_seq"]: pp for pp in c.get(f"/api/devices/{did}/pieces", headers=H(a)).json["pieces"]}
+check("A piece attributed to Alice", ap[10]["operator_id"] == alice and ap[10]["operator_name"] == "Alice", ap.get(10))
+check("unknown badge kept raw, no operator", ap[12]["operator_id"] is None and ap[12]["operator_badge_uid"] == "0499AABB")
+check("invalid badge stored as NULL", ap[13]["operator_badge_uid"] is None and ap[13]["operator_id"] is None)
+bdid = c.get("/api/devices/by_user", headers=H(b)).json["devices"][0]["id"]
+bpieces = c.get(f"/api/devices/{bdid}/pieces", headers=H(b)).json["pieces"]
+check("B piece goes to Bob, never Alice", bpieces[-1]["operator_id"] == bob, bpieces)
+detail = c.get(f"/api/operators/{alice}", headers=H(a)).json
+check("Alice today 1 piece", detail["today"]["pieces_today"] == 1 and detail["today"]["machines"][0]["machine_id"] == mid, detail)
+mach = c.get("/api/machines", headers=H(a)).json["machines"]
+check("machine shows latest piece operator", mach[0]["latest_piece"]["piece_seq"] == 14 and mach[0]["current_operator"] is None, mach[0])
+ub = c.get("/api/operators/unknown-badges", headers=H(a)).json
+check("unknown badges lists 0499AABB", [u["badge_uid"] for u in ub] == ["0499AABB"] and ub[0]["piece_count"] == 1, ub)
+check("B sees no A unknown badges", c.get("/api/operators/unknown-badges", headers=H(b)).json == [])
+# B registers A's unknown badge with backfill: must not touch A's pieces
+rb2 = c.post("/api/operators", headers=H(b), json={"name": "Bea", "badge_uid": "0499AABB", "backfill_days": 7})
+check("B backfill cannot touch A pieces", rb2.status_code == 201 and rb2.json["backfilled_pieces"] == 0, rb2.json)
+rc = c.post("/api/operators", headers=H(a), json={"name": "Chandra", "badge_uid": "0499AABB", "backfill_days": 7})
+check("A register unknown badge with backfill", rc.status_code == 201 and rc.json["backfilled_pieces"] == 1, rc.json)
+check("unknown badges now empty", c.get("/api/operators/unknown-badges", headers=H(a)).json == [])
+check("moving a held badge refused", c.patch(f"/api/operators/{rc.json['id']}", headers=H(a), json={"badge_uid": "04A1B2C3", "backfill_days": 7}).status_code == 409)
+# deactivate + reissue badge
+check("deactivate Alice", c.patch(f"/api/operators/{alice}", headers=H(a), json={"active": False}).json["active"] is False)
+od = c.post("/api/operators", headers=H(a), json={"name": "Dilan", "badge_uid": "04A1B2C3"})
+check("reissue badge after deactivation", od.status_code == 201, od.json)
+check("reactivating Alice conflicts", c.patch(f"/api/operators/{alice}", headers=H(a), json={"active": True}).status_code == 409)
+insert_piece(MAC, piece(15, "04A1B2C3"))
+ap = {pp["piece_seq"]: pp for pp in c.get(f"/api/devices/{did}/pieces", headers=H(a)).json["pieces"]}
+check("reissued badge goes to Dilan, old piece keeps Alice", ap[15]["operator_id"] == od.json["id"] and ap[10]["operator_id"] == alice)
+mach = c.get("/api/machines", headers=H(a)).json["machines"]
+check("machine current operator", (mach[0]["current_operator"] or {}).get("name") == "Dilan", mach[0])
+check("active must be bool", c.patch(f"/api/operators/{alice}", headers=H(a), json={"active": "yes"}).status_code == 400)
+check("no DELETE route", c.delete(f"/api/operators/{alice}", headers=H(a)).status_code == 405)
+
 # users
 users = c.get("/api/org/users", headers=H(a)).json["users"]
 aid = [u for u in users if u["email"] == "a@acme.com"][0]["id"]

@@ -17,6 +17,7 @@
 BEGIN;
 DROP TABLE IF EXISTS pieces              CASCADE;
 DROP TABLE IF EXISTS line_stations       CASCADE;
+DROP TABLE IF EXISTS operators           CASCADE;
 DROP TABLE IF EXISTS lines               CASCADE;
 DROP TABLE IF EXISTS devices             CASCADE;
 DROP TABLE IF EXISTS machines            CASCADE;

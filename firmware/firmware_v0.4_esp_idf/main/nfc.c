@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #define PN532_ADDR         0x24
 #define PN532_PREAMBLE     0x00
@@ -16,6 +17,11 @@
 #define PN532_STARTCODE2   0xFF
 #define PN532_POSTAMBLE    0x00
 #define PN532_HOSTTOPN532  0xD4
+
+/* A card counts as removed after this many polls in a row without it (~800 ms).
+ * One missed read (I2C glitch, card at the edge of the field) is not a new tap. */
+#define NFC_ABSENT_POLLS_TO_CLEAR  2
+#define NFC_POLL_INTERVAL_MS       400
 
 static const char *TAG = "NFC";
 static i2c_master_dev_handle_t g_dev = NULL;
@@ -103,29 +109,45 @@ static void nfc_task(void *pv)
         }
     }
 
-    /* InListPassiveTarget: poll for 1 Type-A target */
+    /* InListPassiveTarget: poll for 1 Type-A target.
+     *
+     * Tap detection: a tap is a card APPEARING on the reader (or a different card
+     * replacing it). A card left on the reader is one tap, not one every 400 ms.
+     * "No target" and a response timeout both count as an empty poll. */
     uint8_t poll_cmd[3] = { 0x4A, 0x01, 0x00 };
+    char    last_uid[OPERATOR_UID_MAX] = {0};   /* card currently considered present */
+    int     empty_polls = 0;
+
     while (1) {
+        char uid[OPERATOR_UID_MAX] = {0};       /* this poll's card, "" if none */
         if (pn532_write_command(poll_cmd, 3) == ESP_OK) {
             vTaskDelay(pdMS_TO_TICKS(30));
             uint8_t reply[32];
-            if (pn532_read_response(reply, 20) == ESP_OK) {
-                uint8_t targets = reply[2];
-                if (targets > 0) {
-                    uint8_t uid_len = reply[7];
-                    char hex[32] = {0};
-                    char byte[4];
-                    for (int i = 0; i < uid_len && i < 10; i++) {
-                        snprintf(byte, sizeof(byte), "%02X ", reply[8 + i]);
-                        strcat(hex, byte);
+            if (pn532_read_response(reply, 20) == ESP_OK && reply[2] > 0) {
+                uint8_t uid_len = reply[7];
+                if (uid_len >= 4 && uid_len <= 10) {
+                    /* Uppercase hex, no separators: the piece JSON / backend format. */
+                    for (int i = 0; i < uid_len; i++) {
+                        snprintf(&uid[i * 2], 3, "%02X", reply[8 + i]);
                     }
-                    state_set_nfc(hex);
-                } else {
-                    state_set_nfc("SEARCHING...");
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(400));
+
+        if (uid[0] != '\0') {
+            empty_polls = 0;
+            if (strcmp(uid, last_uid) != 0) {
+                strcpy(last_uid, uid);
+                ESP_LOGI(TAG, "badge tap: %s", uid);
+                state_badge_tap(uid, (uint32_t)(esp_timer_get_time() / 1000));
+            }
+            state_set_nfc(uid);
+        } else if (last_uid[0] != '\0' && ++empty_polls >= NFC_ABSENT_POLLS_TO_CLEAR) {
+            last_uid[0] = '\0';
+            state_set_nfc("");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(NFC_POLL_INTERVAL_MS));
     }
 }
 
