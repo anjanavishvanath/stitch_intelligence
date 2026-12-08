@@ -92,6 +92,7 @@ static void indicator_task(void *pv)
 {
     device_snapshot_t s;
     uint32_t last_piece_seq   = 0;
+    uint32_t last_tap_seq     = 0;
     uint32_t flash_until_ms   = 0;
     uint8_t  flash_r = 0, flash_g = 0, flash_b = 0;
 
@@ -110,6 +111,13 @@ static void indicator_task(void *pv)
             } else {
                 flash_r = 255; flash_g = 0;   flash_b = 0;    /* red — heavy adjustment */
             }
+        }
+
+        /* Badge tap: short blue flash so the operator sees the read registered. */
+        if (s.badge_tap_seq != last_tap_seq) {
+            last_tap_seq   = s.badge_tap_seq;
+            flash_until_ms = now + 300;
+            flash_r = 0; flash_g = 80; flash_b = 255;
         }
 
         if (now < flash_until_ms) {

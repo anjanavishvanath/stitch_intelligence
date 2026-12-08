@@ -1,22 +1,23 @@
-"""Sewing-machine telemetry simulator — stand-in for ESP32 firmware until the real thing ships.
+"""Sewing-machine piece simulator: publishes piece JSON like firmware_v0.4 does.
 
-Connects to the broker with a device's provisioned MQTT credentials and publishes
-JSON telemetry on `stitch/device/<MAC>/telemetry` at a configurable cadence,
-modelling rough but recognizably-real sewing behaviour: pedal-pressed cycles
-during which the stitch counter ticks up, brief idle gaps between cycles where
-the operator handles the next piece, an occasional `trim` event at cycle end.
+Connects with a device's provisioned MQTT credentials and publishes one completed piece
+on `stitch/device/<MAC>/pieces` (QoS 1) every few seconds, using the same JSON contract as
+the firmware (see CLAUDE.md "Piece JSON schema"), including the optional `operator_uid`
+added in Phase 3.4.
 
-Run multiple instances in parallel to simulate a production line.
+Operator options (Phase 3.4):
+    --operator-uid 04A1B2C3          every piece carries this badge
+    --operator-uid 04A1B2C3,0499AABB  rotate badges every --swap-every pieces (badge swaps)
+    (none)                            no operator_uid key, exactly like pre-3.4 firmware
+    --operator-uid "04 A1 B2 C3 "     old spaced format; the ingestor normalises it
+    --operator-uid ZZZ                invalid; the ingestor logs it and stores NULL
 
 Usage:
     pip install paho-mqtt
-    python tools/device_simulator.py \\
-        --mac AA:BB:CC:DD:EE:03 \\
-        --password <mqtt_pass from /api/devices/activate> \\
-        --broker 213.188.218.253 \\
-        --interval 0.5
+    python tools/device_simulator.py --mac AA:BB:CC:DD:EE:03 --password <mqtt_pass> \\
+        --broker localhost --operator-uid 04A1B2C3
 
-Press Ctrl+C to stop.
+Run several instances in parallel to simulate a line. Ctrl+C to stop.
 """
 
 import argparse
@@ -30,94 +31,68 @@ import paho.mqtt.client as mqtt
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Simulate a sewing-machine MQTT device.")
-    p.add_argument("--mac", required=True, help="MAC of the provisioned device (becomes the MQTT username).")
+    p = argparse.ArgumentParser(description="Simulate a sewing-machine node publishing pieces.")
+    p.add_argument("--mac", required=True, help="MAC of the provisioned device (MQTT username).")
     p.add_argument("--password", required=True, help="mqtt_pass returned by /api/devices/activate.")
-    p.add_argument("--broker", default="213.188.218.253", help="Broker host or IP.")
+    p.add_argument("--broker", default="localhost", help="Broker host or IP.")
     p.add_argument("--port", type=int, default=1883)
-    p.add_argument("--interval", type=float, default=0.5, help="Seconds between published messages.")
-    p.add_argument("--initial-count", type=int, default=0, help="Starting stitch count.")
-    p.add_argument(
-        "--rate-per-sec", type=float, default=20.0,
-        help="Stitches per second while pedal is engaged (real machines: 30-80).")
-    p.add_argument("--cycle-len-sec", type=float, default=8.0,
-                   help="Average duration of one sewing cycle (pedal-pressed phase).")
-    p.add_argument("--handling-len-sec", type=float, default=4.0,
-                   help="Average duration of handling gap between cycles.")
+    p.add_argument("--cycle-sec", type=float, default=12.0, help="Mean piece cycle time.")
+    p.add_argument("--count", type=int, default=0, help="Stop after N pieces (0 = forever).")
+    p.add_argument("--operator-uid", default=None,
+                   help="Badge UID(s) to send as operator_uid; comma-separated to rotate.")
+    p.add_argument("--swap-every", type=int, default=5, help="Pieces per badge when rotating.")
+    p.add_argument("--abandon-rate", type=float, default=0.05, help="Share of ABANDONED pieces.")
     return p.parse_args()
 
 
-class SewingSession:
-    """Tiny state machine: alternating SEWING and HANDLING phases, trim at end of SEWING."""
-
-    SEWING = "sewing"
-    HANDLING = "handling"
-
-    def __init__(self, initial_count: int, rate_per_sec: float, cycle_len: float, handling_len: float):
-        self.stitch_count = initial_count
-        self.rate_per_sec = rate_per_sec
-        self.mean_cycle = cycle_len
-        self.mean_handling = handling_len
-        self.phase = self.HANDLING  # start idle
-        self.phase_started_at = time.monotonic()
-        self.phase_duration = random.uniform(0.5, self.mean_handling)
-        self.trim_pending = False  # fires once at the moment of cycle end
-
-    def _maybe_switch_phase(self) -> None:
-        elapsed = time.monotonic() - self.phase_started_at
-        if elapsed < self.phase_duration:
-            return
-        if self.phase == self.SEWING:
-            # End of cycle — trim event, then idle/handling phase.
-            self.phase = self.HANDLING
-            self.phase_duration = random.uniform(
-                self.mean_handling * 0.5, self.mean_handling * 1.5)
-            self.trim_pending = True  # signaled on the next sample
-        else:
-            self.phase = self.SEWING
-            self.phase_duration = random.uniform(
-                self.mean_cycle * 0.6, self.mean_cycle * 1.4)
-        self.phase_started_at = time.monotonic()
-
-    def sample(self, dt: float) -> dict:
-        """Advance state by `dt` seconds and return one telemetry payload."""
-        self._maybe_switch_phase()
-
-        if self.phase == self.SEWING:
-            # ~Poisson-ish increment with a bit of jitter so the line isn't perfectly straight
-            stitches_this_tick = max(0, int(random.gauss(self.rate_per_sec * dt, 1.5)))
-            self.stitch_count += stitches_this_tick
-            foot = 1
-        else:
-            foot = 0
-
-        trim = self.trim_pending
-        self.trim_pending = False  # one-shot
-
-        return {
-            "foot": foot,
-            "stitch_count": self.stitch_count,
-            "trim": trim,
-        }
+def make_piece(seq: int, now_ms: int, cycle_s: float, idle_before_ms: int, abandoned: bool) -> dict:
+    """One piece with 1-3 stitch segments and adjustments between them."""
+    total_ms = int(random.uniform(0.7, 1.3) * cycle_s * 1000)
+    trim_wipe = 0 if abandoned else random.randint(400, 900)
+    work_ms = total_ms - trim_wipe
+    n_stitch = random.randint(1, 3)
+    adjust_ms = int(work_ms * random.uniform(0.1, 0.3)) if n_stitch > 1 else 0
+    stitch_ms = work_ms - adjust_ms
+    segments, idx, stitches_total = [], 1, 0
+    for i in range(n_stitch):
+        dur = stitch_ms // n_stitch
+        hz = round(random.uniform(45, 75), 1)
+        count = int(dur / 1000 * hz)
+        stitches_total += count
+        segments.append({"segment_index": idx, "type": "stitch", "stitch_count": count,
+                         "duration_ms": dur, "avg_hz": hz})
+        idx += 1
+        if i < n_stitch - 1:
+            segments.append({"segment_index": idx, "type": "adjust",
+                             "duration_ms": adjust_ms // (n_stitch - 1)})
+            idx += 1
+    return {
+        "piece_seq": seq,
+        "piece_started_at_ms": now_ms - total_ms,
+        "piece_completed_at_ms": now_ms,
+        "idle_before_ms": idle_before_ms,
+        "total_cycle_time_ms": total_ms,
+        "total_stitching_ms": stitch_ms,
+        "total_adjustment_ms": adjust_ms,
+        "total_stitches": stitches_total,
+        "avg_stitch_hz": round(stitches_total / (stitch_ms / 1000), 1) if stitch_ms else 0,
+        "adjustment_count": n_stitch - 1,
+        "trim_and_wipe_time_ms": trim_wipe,
+        "status": "ABANDONED" if abandoned else "COMPLETED",
+        "segments": segments,
+    }
 
 
 def main() -> None:
     args = parse_args()
-    topic = f"stitch/device/{args.mac}/telemetry"
-
-    session = SewingSession(
-        initial_count=args.initial_count,
-        rate_per_sec=args.rate_per_sec,
-        cycle_len=args.cycle_len_sec,
-        handling_len=args.handling_len_sec,
-    )
+    topic = f"stitch/device/{args.mac}/pieces"
+    badges = [b for b in (args.operator_uid or "").split(",") if b] if args.operator_uid else []
 
     client = mqtt.Client(client_id=f"simulator-{args.mac}")
     client.username_pw_set(args.mac, args.password)
-
     connected = {"ok": False}
 
-    def on_connect(c, _u, _f, rc):
+    def on_connect(_c, _u, _f, rc):
         if rc == 0:
             connected["ok"] = True
             print(f"[sim] connected to {args.broker}:{args.port} as {args.mac}", flush=True)
@@ -125,13 +100,8 @@ def main() -> None:
             print(f"[sim] connect failed rc={rc} (4=bad creds, 5=not authorised)", flush=True)
             sys.exit(2)
 
-    def on_disconnect(_c, _u, rc):
-        print(f"[sim] disconnected rc={rc}", flush=True)
-
     client.on_connect = on_connect
-    client.on_disconnect = on_disconnect
 
-    # Graceful Ctrl+C
     def handle_sigint(_signum, _frame):
         print("\n[sim] stopping", flush=True)
         client.loop_stop()
@@ -139,11 +109,8 @@ def main() -> None:
         sys.exit(0)
 
     signal.signal(signal.SIGINT, handle_sigint)
-
     client.connect(args.broker, args.port, keepalive=30)
     client.loop_start()
-
-    # Wait briefly for the connection ack.
     deadline = time.monotonic() + 5.0
     while not connected["ok"] and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -151,15 +118,25 @@ def main() -> None:
         print("[sim] no CONNACK within 5s; bailing.", flush=True)
         sys.exit(2)
 
-    print(f"[sim] publishing to {topic} every {args.interval}s — Ctrl+C to stop\n", flush=True)
-    while True:
-        payload = session.sample(args.interval)
-        client.publish(topic, json.dumps(payload), qos=0)
-        marker = "↗" if payload["foot"] else "·"
-        trim_marker = "  ✂" if payload["trim"] else ""
-        print(f"{marker} stitch_count={payload['stitch_count']:>6}  foot={payload['foot']}{trim_marker}",
-              flush=True)
-        time.sleep(args.interval)
+    boot = time.monotonic()
+    seq, last_done_ms = 0, 0
+    while args.count == 0 or seq < args.count:
+        idle_s = random.uniform(1.0, 4.0)
+        time.sleep(idle_s + args.cycle_sec * 0.2)  # don't actually wait a whole cycle
+        seq += 1
+        now_ms = int((time.monotonic() - boot) * 1000) + int(args.cycle_sec * 1000)
+        piece = make_piece(seq, now_ms, args.cycle_sec, int(idle_s * 1000),
+                           random.random() < args.abandon_rate)
+        payload = {"device_mac": args.mac, **piece}
+        if badges:
+            payload["operator_uid"] = badges[((seq - 1) // max(1, args.swap_every)) % len(badges)]
+        info = client.publish(topic, json.dumps(payload), qos=1)
+        info.wait_for_publish(timeout=5)
+        print(f"[sim] piece {seq:>4} {piece['status']:<9} cycle={piece['total_cycle_time_ms']:>6} ms"
+              f"  operator_uid={payload.get('operator_uid', '-')}", flush=True)
+        last_done_ms = now_ms
+    client.loop_stop()
+    client.disconnect()
 
 
 if __name__ == "__main__":

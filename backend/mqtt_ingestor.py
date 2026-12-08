@@ -2,8 +2,10 @@
 
 Topic: stitch/device/<MAC>/pieces   Payload: piece JSON (see CLAUDE.md).
 
-Each piece is inserted via db_helpers.insert_piece, which snapshots org_id, machine_id and
-line_id from the device row at ingest time. Pieces from a MAC with no devices row are dropped.
+Each piece is inserted via db_helpers.insert_piece, which snapshots org_id, machine_id,
+line_id and operator_id at ingest time. Pieces from a MAC with no devices row are dropped.
+`operator_uid` is optional (firmware before Phase 3.4 never sends it); an invalid one is
+logged and stored as NULL, and never causes the piece to be dropped.
 
 Tolerant to malformed payloads and unknown topics: logs a warning and moves on.
 A bad message must never crash the ingestor; live deployments depend on it.
@@ -16,6 +18,7 @@ import time
 
 import paho.mqtt.client as mqtt
 
+from utilities.badge_uid import normalize_badge_uid
 from utilities.db_helpers import insert_piece
 
 # --- MQTT config ---
@@ -31,6 +34,9 @@ PIECES_TOPIC_RE = re.compile(r"^stitch/device/([^/]+)/pieces$")
 
 def persist_piece(device_mac: str, payload: dict) -> None:
     """Insert one piece. Never raises."""
+    raw_uid = payload.get("operator_uid")
+    if raw_uid is not None and normalize_badge_uid(raw_uid) is None:
+        print(f"Ignoring invalid operator_uid from {device_mac}: {str(raw_uid)[:40]!r}", flush=True)
     try:
         if not insert_piece(device_mac.upper(), payload):
             print(f"Dropped piece from unknown device {device_mac}", flush=True)

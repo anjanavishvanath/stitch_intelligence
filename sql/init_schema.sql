@@ -148,8 +148,29 @@ CREATE INDEX IF NOT EXISTS idx_line_stations_line ON line_stations (line_id, sta
 
 
 -- ============================================================
+-- Operators (Phase 3.4) - people who sew, identified by an NFC badge.
+-- badge_uid: uppercase hex, no separators. One ACTIVE holder per badge per org;
+-- deactivate instead of deleting so past pieces keep their operator.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS operators (
+    id            SERIAL PRIMARY KEY,
+    org_id        INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name          TEXT    NOT NULL,
+    employee_code TEXT,
+    badge_uid     TEXT,
+    active        BOOLEAN NOT NULL DEFAULT TRUE,
+    created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT operators_badge_uid_format CHECK (badge_uid ~ '^[0-9A-F]{8,20}$')
+);
+CREATE INDEX IF NOT EXISTS idx_operators_org ON operators (org_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_operators_org_badge_active
+    ON operators (org_id, badge_uid) WHERE active AND badge_uid IS NOT NULL;
+
+
+-- ============================================================
 -- Pieces — one row per completed (or abandoned) sewing cycle.
--- org_id, machine_id and line_id are SNAPSHOTTED at ingest time from the device's
+-- org_id, machine_id, line_id and operator_id are SNAPSHOTTED at ingest time from the device's
 -- current state. Pieces from a MAC with no devices row are dropped by the ingestor.
 -- ============================================================
 CREATE TABLE IF NOT EXISTS pieces (
@@ -171,9 +192,12 @@ CREATE TABLE IF NOT EXISTS pieces (
     trim_and_wipe_time_ms INTEGER,
     status                TEXT,
     segments              JSONB,
-    received_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+    received_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    operator_id           INTEGER   REFERENCES operators(id) ON DELETE SET NULL,  -- snapshot at ingest (Phase 3.4)
+    operator_badge_uid    TEXT                                                   -- raw badge from the piece JSON
 );
 CREATE INDEX IF NOT EXISTS idx_pieces_org_recv     ON pieces (org_id,     received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_device_recv  ON pieces (device_mac, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_machine_recv ON pieces (machine_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_line_recv    ON pieces (line_id,    received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pieces_operator_recv ON pieces (operator_id, received_at DESC);

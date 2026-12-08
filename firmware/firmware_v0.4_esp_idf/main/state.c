@@ -3,6 +3,9 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "esp_log.h"
+
+static const char *TAG = "OPERATOR";
 
 static device_snapshot_t g;
 static SemaphoreHandle_t g_mtx = NULL;
@@ -15,7 +18,7 @@ void state_init(void)
     g_mtx = xSemaphoreCreateMutex();
     memset(&g, 0, sizeof(g));
     g.state = DEV_ST_BOOT;
-    strcpy(g.nfc_uid, "SEARCHING...");
+    /* nfc_uid and operator_uid start empty: nobody is logged in after a boot. */
 }
 
 void state_get(device_snapshot_t *out)
@@ -54,6 +57,59 @@ void state_set_nfc(const char *uid)
     strncpy(g.nfc_uid, uid, sizeof(g.nfc_uid) - 1);
     g.nfc_uid[sizeof(g.nfc_uid) - 1] = '\0';
     UNLOCK();
+}
+
+void state_badge_tap(const char *uid, uint32_t now_ms)
+{
+    if (uid == NULL || uid[0] == '\0') return;
+    bool changed = false;
+    LOCK();
+    g.badge_tap_seq++;
+    if (strncmp(g.operator_uid, uid, sizeof(g.operator_uid)) != 0) {
+        strncpy(g.operator_uid, uid, sizeof(g.operator_uid) - 1);
+        g.operator_uid[sizeof(g.operator_uid) - 1] = '\0';
+        g.operator_since_ms = now_ms;
+        changed = true;
+    }
+    UNLOCK();
+    if (changed) ESP_LOGI(TAG, "logged in: %s", uid);
+}
+
+void state_operator_logout(void)
+{
+    LOCK();
+    bool had = g.operator_uid[0] != '\0';
+    g.operator_uid[0]   = '\0';
+    g.operator_since_ms = 0;
+    UNLOCK();
+    if (had) ESP_LOGI(TAG, "logged out");
+}
+
+bool state_get_operator(char *out, size_t n)
+{
+    if (out == NULL || n == 0) return false;
+    LOCK();
+    strncpy(out, g.operator_uid, n - 1);
+    out[n - 1] = '\0';
+    UNLOCK();
+    return out[0] != '\0';
+}
+
+bool state_operator_idle_logout(uint32_t last_stitch_ms, uint32_t now_ms, uint32_t idle_limit_ms)
+{
+    bool logged_out = false;
+    LOCK();
+    if (g.operator_uid[0] != '\0') {
+        uint32_t since = (last_stitch_ms > g.operator_since_ms) ? last_stitch_ms : g.operator_since_ms;
+        if ((now_ms - since) > idle_limit_ms) {
+            g.operator_uid[0]   = '\0';
+            g.operator_since_ms = 0;
+            logged_out = true;
+        }
+    }
+    UNLOCK();
+    if (logged_out) ESP_LOGI(TAG, "auto-logout after %lu ms without stitching", (unsigned long)idle_limit_ms);
+    return logged_out;
 }
 
 void state_note_piece_complete(uint32_t seq, uint32_t cycle_ms,

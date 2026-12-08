@@ -45,7 +45,8 @@ static lv_obj_t *lbl_pieces     = NULL;
 static lv_obj_t *lbl_cycle      = NULL;
 static lv_obj_t *lbl_ratio      = NULL;
 static lv_obj_t *lbl_adj        = NULL;
-static lv_obj_t *lbl_nfc        = NULL;
+static lv_obj_t *lbl_operator   = NULL;
+static lv_obj_t *btn_logout     = NULL;
 static lv_obj_t *lbl_switches   = NULL;
 static lv_obj_t *lbl_wifi       = NULL;
 static lv_obj_t *lbl_mqtt       = NULL;
@@ -130,6 +131,14 @@ static void led_btn_cb(lv_event_t *e)
     expander_write_leds(g_led_state);
 }
 
+/* "LOG OUT" button. LVGL runs this on the GUI task (core 1); state.c is mutex-protected.
+ * LV_EVENT_CLICKED fires on release inside the button, so a brushed touch that slides
+ * off it does nothing. */
+static void logout_btn_cb(lv_event_t *e)
+{
+    state_operator_logout();
+}
+
 static void ui_timer_cb(lv_timer_t *t)
 {
     /* Poll expander switches into shared state, then read snapshot for UI. */
@@ -157,8 +166,16 @@ static void ui_timer_cb(lv_timer_t *t)
         lv_label_set_text(lbl_adj, buf);
     }
 
-    snprintf(buf, sizeof(buf), "NFC: %s", s.nfc_uid);
-    lv_label_set_text(lbl_nfc, buf);
+    if (s.operator_uid[0] != '\0') {
+        snprintf(buf, sizeof(buf), "Operator: %s", s.operator_uid);
+        lv_label_set_text(lbl_operator, buf);
+        lv_obj_set_style_text_color(lbl_operator, lv_color_hex(0x4CAF50), 0);
+        lv_obj_remove_flag(btn_logout, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_label_set_text(lbl_operator, "Tap badge to log in");
+        lv_obj_set_style_text_color(lbl_operator, lv_color_hex(0xFF7F27), 0);
+        lv_obj_add_flag(btn_logout, LV_OBJ_FLAG_HIDDEN);
+    }
 
     snprintf(buf, sizeof(buf), "SW: 0x%X", s.switch_mask);
     lv_label_set_text(lbl_switches, buf);
@@ -245,12 +262,25 @@ static void build_dashboard(void)
     lv_obj_set_style_text_font(lbl_adj, &lv_font_montserrat_14, 0);
     lv_obj_align(lbl_adj, LV_ALIGN_TOP_RIGHT, -12, 108);
 
-    /* --- Footer: NFC UID, switches, LED-toggle test button ------------- */
-    lbl_nfc = lv_label_create(scr);
-    lv_label_set_text(lbl_nfc, "NFC: SEARCHING...");
-    lv_obj_set_style_text_color(lbl_nfc, lv_color_hex(0xFF7F27), 0);
-    lv_obj_set_style_text_font(lbl_nfc, &lv_font_montserrat_14, 0);
-    lv_obj_align(lbl_nfc, LV_ALIGN_BOTTOM_LEFT, 12, -34);
+    /* --- Footer: operator + LOG OUT, switches, LED-toggle test button --- */
+    lbl_operator = lv_label_create(scr);
+    lv_label_set_text(lbl_operator, "Tap badge to log in");
+    lv_obj_set_style_text_color(lbl_operator, lv_color_hex(0xFF7F27), 0);
+    lv_obj_set_style_text_font(lbl_operator, &lv_font_montserrat_14, 0);
+    lv_obj_align(lbl_operator, LV_ALIGN_BOTTOM_LEFT, 12, -34);
+
+    btn_logout = lv_button_create(scr);
+    lv_obj_set_size(btn_logout, 110, 30);
+    lv_obj_align(btn_logout, LV_ALIGN_BOTTOM_RIGHT, -12, -52);
+    lv_obj_set_style_bg_color(btn_logout, lv_color_hex(0x3A3A46), 0);
+    lv_obj_set_style_radius(btn_logout, 4, 0);
+    lv_obj_add_event_cb(btn_logout, logout_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(btn_logout, LV_OBJ_FLAG_HIDDEN);   /* shown only while someone is logged in */
+    lv_obj_t *logout_lbl = lv_label_create(btn_logout);
+    lv_label_set_text(logout_lbl, "LOG OUT");
+    lv_obj_set_style_text_color(logout_lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(logout_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_center(logout_lbl);
 
     lbl_switches = lv_label_create(scr);
     lv_label_set_text(lbl_switches, "SW: 0x0");
