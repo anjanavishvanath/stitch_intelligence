@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import api from "../api";
+import { SkeletonCards } from "../components/Skeleton";
 import { useAuth } from "../utilities/AuthProvider";
 import { canEdit } from "../utilities/roles";
 
@@ -65,8 +66,8 @@ export default function MachinesPage() {
             {showForm && (
                 <section className="section">
                     <h2 className="section-title">Register a new machine</h2>
-                    <NewMachineForm
-                        onCreated={() => { setShowForm(false); refresh(); }}
+                    <MachineForm
+                        onSaved={() => { setShowForm(false); refresh(); }}
                     />
                 </section>
             )}
@@ -83,7 +84,7 @@ export default function MachinesPage() {
 
                 <div className="grid-view">
                     {loading ? (
-                        <div className="empty-state"><p>Loading…</p></div>
+                        <SkeletonCards />
                     ) : machines.length === 0 ? (
                         <div className="empty-state">
                             <h3 className="empty-state__title">No machines yet</h3>
@@ -199,7 +200,7 @@ function MachineCard({ machine, allDevices, expanded, onToggleExpand, onChanged 
 
 
 /* ============================================================
- * Pair / unpair / delete panel
+ * Edit details / pair / unpair / delete panel
  * ============================================================ */
 function ManagePanel({ machine, allDevices, onChanged }) {
     // Unpaired devices (in the same org) + this machine's currently paired device
@@ -209,6 +210,7 @@ function ManagePanel({ machine, allDevices, onChanged }) {
     const [selectedDeviceId, setSelectedDeviceId] = useState(machine.device?.id ?? "");
     const [busy, setBusy] = useState(false);
     const [msg,  setMsg]  = useState("");
+    const [editing, setEditing] = useState(false);
 
     const doPair = async () => {
         if (!selectedDeviceId) { setMsg("Pick a device first"); return; }
@@ -250,17 +252,32 @@ function ManagePanel({ machine, allDevices, onChanged }) {
         }
     };
 
+    const panelStyle = {
+        marginTop: "var(--space-4)",
+        padding: "var(--space-4)",
+        background: "var(--bg-dark)",
+        borderRadius: "var(--radius-sm)",
+        border: "1px solid var(--border-color)",
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-3)",
+    };
+
+    if (editing) {
+        return (
+            <div style={panelStyle}>
+                <label className="text-xs text-muted text-uppercase">Machine details</label>
+                <MachineForm
+                    initial={machine}
+                    onSaved={() => { setEditing(false); setMsg("Details saved."); onChanged(); }}
+                    onCancel={() => setEditing(false)}
+                />
+            </div>
+        );
+    }
+
     return (
-        <div style={{
-            marginTop: "var(--space-4)",
-            padding: "var(--space-4)",
-            background: "var(--bg-dark)",
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--border-color)",
-            display: "flex",
-            flexDirection: "column",
-            gap: "var(--space-3)",
-        }}>
+        <div style={panelStyle}>
             <div>
                 <label className="text-xs text-muted text-uppercase" style={{ display: "block", marginBottom: "var(--space-2)" }}>
                     Device pairing
@@ -311,6 +328,14 @@ function ManagePanel({ machine, allDevices, onChanged }) {
                 )}
                 <button
                     type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    onClick={() => { setMsg(""); setEditing(true); }}
+                >
+                    Edit details
+                </button>
+                <button
+                    type="button"
                     className="btn btn-danger btn-sm"
                     style={{ marginLeft: "auto" }}
                     disabled={busy}
@@ -329,13 +354,15 @@ function ManagePanel({ machine, allDevices, onChanged }) {
 
 
 /* ============================================================
- * New-machine form
+ * Machine form: create (no `initial`) or edit (`initial` = machine).
+ * Fields are seeded once, so the 5 s poll doesn't overwrite typing.
  * ============================================================ */
-function NewMachineForm({ onCreated }) {
-    const [name,   setName]   = useState("");
-    const [model,  setModel]  = useState("");
-    const [serial, setSerial] = useState("");
-    const [desc,   setDesc]   = useState("");
+function MachineForm({ initial, onSaved, onCancel }) {
+    const isEdit = !!initial?.id;
+    const [name,   setName]   = useState(initial?.name ?? "");
+    const [model,  setModel]  = useState(initial?.model ?? "");
+    const [serial, setSerial] = useState(initial?.serial_number ?? "");
+    const [desc,   setDesc]   = useState(initial?.description ?? "");
     const [busy,   setBusy]   = useState(false);
     const [err,    setErr]    = useState("");
 
@@ -343,18 +370,23 @@ function NewMachineForm({ onCreated }) {
         e.preventDefault();
         if (!name.trim()) { setErr("Name is required"); return; }
         setErr(""); setBusy(true);
+        const body = {
+            name: name.trim(),
+            model: model.trim() || null,
+            serial_number: serial.trim() || null,
+            description: desc.trim() || null,
+        };
         try {
-            await api.post("/machines", {
-                name: name.trim(),
-                model: model.trim() || null,
-                serial_number: serial.trim() || null,
-                description: desc.trim() || null,
-            });
-            setName(""); setModel(""); setSerial(""); setDesc("");
-            onCreated();
+            if (isEdit) {
+                await api.patch(`/machines/${initial.id}`, body);
+            } else {
+                await api.post("/machines", body);
+                setName(""); setModel(""); setSerial(""); setDesc("");
+            }
+            setBusy(false);
+            onSaved();
         } catch (e) {
             setErr(`Error: ${e.response?.data?.msg || e.message}`);
-        } finally {
             setBusy(false);
         }
     };
@@ -363,23 +395,30 @@ function NewMachineForm({ onCreated }) {
         <form onSubmit={submit} className="provisioning-container">
             <div className="form-group" style={{ maxWidth: "480px" }}>
                 <label>Machine name *</label>
-                <input value={name} onChange={e => setName(e.target.value)} placeholder="Station 3 — Overlock" required />
+                <input value={name} onChange={e => setName(e.target.value)} placeholder="Station 3 — Overlock" maxLength={100} required />
             </div>
             <div className="form-group" style={{ maxWidth: "480px" }}>
                 <label>Model</label>
-                <input value={model} onChange={e => setModel(e.target.value)} placeholder="Juki DDL-8700" />
+                <input value={model} onChange={e => setModel(e.target.value)} placeholder="Juki DDL-8700" maxLength={100} />
             </div>
             <div className="form-group" style={{ maxWidth: "480px" }}>
                 <label>Serial number</label>
-                <input value={serial} onChange={e => setSerial(e.target.value)} placeholder="Optional factory serial" />
+                <input value={serial} onChange={e => setSerial(e.target.value)} placeholder="Optional factory serial" maxLength={100} />
             </div>
             <div className="form-group" style={{ maxWidth: "480px" }}>
                 <label>Description</label>
-                <input value={desc} onChange={e => setDesc(e.target.value)} placeholder="Optional notes" />
+                <input value={desc} onChange={e => setDesc(e.target.value)} placeholder="Optional notes" maxLength={500} />
             </div>
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-                {busy ? "Creating…" : "Create Machine"}
-            </button>
+            <div className="flex-row gap-2 flex-wrap">
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                    {busy ? (isEdit ? "Saving…" : "Creating…") : (isEdit ? "Save" : "Create Machine")}
+                </button>
+                {onCancel && (
+                    <button type="button" className="btn btn-ghost" disabled={busy} onClick={onCancel}>
+                        Cancel
+                    </button>
+                )}
+            </div>
             {err && <p className="error-msg">{err}</p>}
         </form>
     );

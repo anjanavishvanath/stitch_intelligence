@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../utilities/AuthProvider";
 import api from "../api";
+import HourlyBarChart from "../components/charts/HourlyBarChart";
+import { PageSkeleton } from "../components/Skeleton";
 
 const REFRESH_MS = 4000;
 
@@ -50,12 +52,12 @@ export default function Dashboard() {
             </header>
 
             {loading && !summary ? (
-                <div className="empty-state"><p>Loading…</p></div>
+                <PageSkeleton />
             ) : (
                 <>
                     <SummaryStrip summary={summary} />
                     <LinesRow      lines={lines} />
-                    <ThroughputChart hourly={hourly} />
+                    <HourlyBarChart hourly={hourly} />
                 </>
             )}
         </div>
@@ -147,7 +149,7 @@ function LineTile({ line }) {
         : "—";
 
     return (
-        <Link to={`/lines/${line.id}`} className="line-tile">
+        <Link to={`/lines/${line.id}`} className={`line-tile ${online ? "line-tile--live" : ""}`}>
             <div className="line-tile__head">
                 <h3>{line.name}</h3>
                 <span className={`status-dot ${online ? "status-dot--online" : "status-dot--offline"}`} aria-hidden="true"></span>
@@ -171,85 +173,6 @@ function LineTile({ line }) {
                 </div>
             </div>
         </Link>
-    );
-}
-
-
-/* ============================================================
- * Pieces-per-hour bar chart (inline SVG, no dep)
- * ============================================================ */
-function ThroughputChart({ hourly }) {
-    // Fill in missing hours with 0 so the chart is always 24 bars wide.
-    const buckets = Array.from({ length: 24 }, (_, h) => {
-        const found = hourly.find(x => x.hour === h);
-        return found ? found.piece_count : 0;
-    });
-
-    const total = buckets.reduce((a, b) => a + b, 0);
-    const max   = Math.max(...buckets, 1);
-    const now   = new Date().getHours();
-
-    // SVG geometry
-    const W = 720, H = 160;
-    const padL = 30, padR = 10, padT = 12, padB = 24;
-    const innerW = W - padL - padR;
-    const innerH = H - padT - padB;
-    const barW   = innerW / 24;
-
-    return (
-        <section className="section">
-            <h2 className="section-title">
-                Pieces per hour — today
-                <span className="badge" style={{ marginLeft: "var(--space-3)" }}>
-                    total {total}
-                </span>
-            </h2>
-
-            <div className="throughput-chart">
-                <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" width="100%" height={H}>
-                    {/* Baseline */}
-                    <line
-                        x1={padL} y1={padT + innerH} x2={W - padR} y2={padT + innerH}
-                        stroke="var(--border-color)" strokeWidth="1"
-                    />
-
-                    {/* Y-axis max label */}
-                    <text x={4} y={padT + 10} fill="var(--text-muted)" fontSize="10">{max}</text>
-                    <text x={4} y={padT + innerH} fill="var(--text-muted)" fontSize="10">0</text>
-
-                    {/* Bars */}
-                    {buckets.map((v, h) => {
-                        const bh = (v / max) * innerH;
-                        const x  = padL + h * barW + 1;
-                        const y  = padT + innerH - bh;
-                        const isCurrent = h === now;
-                        return (
-                            <g key={h}>
-                                <rect
-                                    x={x} y={y} width={barW - 2} height={bh}
-                                    fill={isCurrent ? "var(--warning-color)" : "var(--accent-primary)"}
-                                    opacity={v > 0 ? 1 : 0.15}
-                                    rx="1"
-                                >
-                                    <title>{`${h}:00 — ${v} piece${v === 1 ? "" : "s"}`}</title>
-                                </rect>
-                                {/* Hour label every 3 hours to reduce clutter */}
-                                {h % 3 === 0 && (
-                                    <text
-                                        x={padL + h * barW + barW / 2} y={H - 8}
-                                        fill="var(--text-muted)" fontSize="10"
-                                        textAnchor="middle"
-                                    >{h}</text>
-                                )}
-                            </g>
-                        );
-                    })}
-                </svg>
-                <p className="text-xs text-faint" style={{ marginTop: "var(--space-2)" }}>
-                    Amber bar = current hour. Cyan bars = past hours. Hover any bar for the exact count.
-                </p>
-            </div>
-        </section>
     );
 }
 

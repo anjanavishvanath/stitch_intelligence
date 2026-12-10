@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import DeviceProvisioning from "../components/DeviceProvisioning";
 import api from "../api";
+import { SkeletonCards } from "../components/Skeleton";
 import { useAuth } from "../utilities/AuthProvider";
 import { isOrgAdmin } from "../utilities/roles";
 
@@ -92,7 +93,7 @@ export default function SensorsPage() {
 
                 <div className="grid-view">
                     {loading ? (
-                        <div className="empty-state"><p>Loading…</p></div>
+                        <SkeletonCards />
                     ) : devices.length === 0 ? (
                         <div className="empty-state">
                             <h3 className="empty-state__title">No machines yet</h3>

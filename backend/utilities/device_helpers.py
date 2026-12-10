@@ -210,12 +210,64 @@ def get_machine_route(machine_id: int):
     return jsonify(machine), 200
 
 
+MACHINE_TEXT_LIMITS = {"name": 100, "model": 100, "serial_number": 100, "description": 500}
+
+
+def _clean_machine_text(v, max_len: int) -> str | None:
+    """Strip a text field; blank becomes None. Raises ValueError on non-string or too long."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError
+    v = v.strip()
+    if len(v) > max_len:
+        raise ValueError
+    return v or None
+
+
 def update_machine_route(machine_id: int):
-    """PATCH a machine (name/model/serial/description/max_rpm), org-scoped."""
+    """PATCH a machine (name/model/serial/description/max_rpm), org-scoped.
+
+    Only the machines row changes. Pieces keep their machine_id snapshot, so history is untouched
+    (name/model are looked up live, so a rename also relabels past data).
+    """
     org_id = current_org_id()
-    data = request.get_json() or {}
-    if not update_machine(machine_id, org_id, data):
-        return jsonify({"msg": "Machine not found or no updatable fields"}), 404
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"msg": "Body must be a JSON object"}), 400
+
+    fields = {}
+    for key, max_len in MACHINE_TEXT_LIMITS.items():
+        if key in data:
+            try:
+                fields[key] = _clean_machine_text(data[key], max_len)
+            except ValueError:
+                return jsonify({"msg": f"{key} must be text of at most {max_len} characters"}), 400
+    if "name" in fields and not fields["name"]:
+        return jsonify({"msg": "name cannot be empty"}), 400
+    if "max_rpm" in data:
+        rpm = data["max_rpm"]
+        if rpm is None or rpm == "":
+            rpm = 0
+        if isinstance(rpm, bool) or not isinstance(rpm, (int, str)):
+            return jsonify({"msg": "max_rpm must be a whole number >= 0"}), 400
+        try:
+            rpm = int(rpm)
+        except ValueError:
+            return jsonify({"msg": "max_rpm must be a whole number >= 0"}), 400
+        if rpm < 0 or rpm > 100000:
+            return jsonify({"msg": "max_rpm must be a whole number >= 0"}), 400
+        fields["max_rpm"] = rpm
+    if not fields:
+        return jsonify({"msg": "No editable fields given"}), 400
+
+    try:
+        updated = update_machine(machine_id, org_id, fields)
+    except Exception as e:
+        print(f"Error updating machine {machine_id} for org {org_id}: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+    if not updated:
+        return jsonify({"msg": "Machine not found"}), 404
     return jsonify(get_machine_for_org(machine_id, org_id)), 200
 
 

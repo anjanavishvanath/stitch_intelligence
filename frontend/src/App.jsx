@@ -2,6 +2,7 @@ import { Outlet, Link, NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from './utilities/AuthProvider';
 import { isOrgAdmin } from './utilities/roles';
 import './App.css';
+import logoMark from './assets/brand/logo-mark.svg';
 
 export default function App() {
   const { user, logout } = useAuth();
@@ -16,7 +17,13 @@ export default function App() {
     <div className="app-shell">
       {user && (
         <nav className="app-nav">
-          <Link to="/" className="app-nav__brand">Stitch Intelligence</Link>
+          <Link to="/" className="app-nav__brand">
+            <img src={logoMark} alt="" className="app-nav__logo" height="26" />
+            <span className="app-nav__brand-text">
+              <span className="app-nav__brand-name">Stitch</span>
+              <span className="app-nav__brand-sub">Intelligence</span>
+            </span>
+          </Link>
 
           <div className="app-nav__links">
             {user.isPlatformAdmin ? (

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import api from "../api";
+import { SkeletonRows } from "../components/Skeleton";
 import { useAuth } from "../utilities/AuthProvider";
 import { canEdit } from "../utilities/roles";
 import { fmtMs, fmtPct, fmtBadge, fmtAgo, normalizeBadge } from "../utilities/format";
@@ -123,7 +124,7 @@ export default function OperatorsPage() {
                     {!loading && <span className="badge" style={{ marginLeft: "var(--space-3)" }}>{active} active</span>}
                 </h2>
                 {loading ? (
-                    <div className="empty-state"><p>Loading…</p></div>
+                    <SkeletonRows />
                 ) : operators.length === 0 ? (
                     <div className="empty-state">
                         <h3 className="empty-state__title">No operators yet</h3>

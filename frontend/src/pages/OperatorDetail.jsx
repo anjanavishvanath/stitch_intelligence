@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from "react";
 import { Link, useParams } from "react-router-dom";
 import api from "../api";
 import { fmtMs, fmtBadge, fmtAgo } from "../utilities/format";
+import HourlyBarChart from "../components/charts/HourlyBarChart";
+import { PageSkeleton } from "../components/Skeleton";
 
 const REFRESH_MS = 10000;
 
@@ -38,7 +40,7 @@ export default function OperatorDetail() {
             </div>
         );
     }
-    if (!op) return <div className="page"><div className="empty-state"><p>Loading…</p></div></div>;
+    if (!op) return <div className="page"><PageSkeleton rows={false} /></div>;
 
     const t = op.today ?? {};
     const stitching = t.stitching_ratio_pct;
@@ -106,7 +108,7 @@ export default function OperatorDetail() {
                 </p>
             </section>
 
-            <HourlyChart hourly={t.hourly ?? []} />
+            <HourlyBarChart hourly={t.hourly ?? []} />
         </div>
     );
 }
@@ -118,42 +120,5 @@ function Kpi({ label, value, sub, accent }) {
             <div className="summary-stat__value">{value}</div>
             <div className="summary-stat__sub">{sub}</div>
         </div>
-    );
-}
-
-/* Pieces per hour today, inline SVG (same geometry as the dashboard chart). */
-function HourlyChart({ hourly }) {
-    const buckets = Array.from({ length: 24 }, (_, h) => hourly.find(x => x.hour === h)?.piece_count ?? 0);
-    const max = Math.max(...buckets, 1);
-    const W = 720, H = 160, padL = 30, padR = 10, padT = 12, padB = 24;
-    const innerW = W - padL - padR, innerH = H - padT - padB, barW = innerW / 24;
-
-    return (
-        <section className="section">
-            <h2 className="section-title">Pieces per hour — today</h2>
-            <div className="throughput-chart">
-                <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" width="100%" height={H}>
-                    <line x1={padL} y1={padT + innerH} x2={W - padR} y2={padT + innerH}
-                          stroke="var(--border-color)" strokeWidth="1" />
-                    <text x={4} y={padT + 10} fill="var(--text-muted)" fontSize="10">{max}</text>
-                    <text x={4} y={padT + innerH} fill="var(--text-muted)" fontSize="10">0</text>
-                    {buckets.map((v, h) => {
-                        const bh = (v / max) * innerH;
-                        return (
-                            <g key={h}>
-                                <rect x={padL + h * barW + 1} y={padT + innerH - bh} width={barW - 2} height={bh}
-                                      fill="var(--accent-primary)" opacity={v > 0 ? 1 : 0.15} rx="1">
-                                    <title>{`${h}:00 — ${v} piece${v === 1 ? "" : "s"}`}</title>
-                                </rect>
-                                {h % 3 === 0 && (
-                                    <text x={padL + h * barW + barW / 2} y={H - 8} fill="var(--text-muted)"
-                                          fontSize="10" textAnchor="middle">{h}</text>
-                                )}
-                            </g>
-                        );
-                    })}
-                </svg>
-            </div>
-        </section>
     );
 }
