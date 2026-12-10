@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <style>
+      .bg { fill: #121212; }
+      .needle { fill: #00BCD4; }
+      .stitch-line { fill: none; stroke: #00BCD4; stroke-width: 14; stroke-linecap: round; stroke-linejoin: round; }
+      .stitch-dashed { fill: none; stroke: #00BCD4; stroke-width: 11; stroke-dasharray: 18, 22; stroke-linecap: round; stroke-linejoin: round; }
+      .node { fill: #00BCD4; }
+    </style>
+  </defs>
+
+  
+  <rect width="100%" height="100%" class="bg" />
+
+  
+  <g transform="translate(110, 100) scale(1.65)">
+    
+    <path class="needle" d="M 46,12 C 43,12 40,15 39,23 L 26,118 C 25,123 26,126 28,126 C 30,126 32,123 35,114 L 54,23 C 53,15 50,12 46,12 Z M 46,24 C 44.5,24 43.5,22.5 43.5,20.5 C 43.5,18.5 44.5,17 46,17 C 47.5,17 48.5,18.5 48.5,20.5 C 48.5,22.5 47.5,24 46,24 Z" />
+    
+    
+    <path class="stitch-dashed" d="M 46,20 C 24,15 5,30 5,56 C 5,82 25,92 38,105 C 42,110 42,118 36,122" />
+    
+    
+    <path class="stitch-line" d="M 46,20 C 58,15 62,35 70,55 L 94,82 L 122,50 L 150,70 L 178,35" />
+    
+    
+    <circle cx="70" cy="55" r="14" class="node" />
+    <circle cx="94" cy="82" r="14" class="node" />
+    <circle cx="122" cy="50" r="14" class="node" />
+    <circle cx="150" cy="70" r="14" class="node" />
+    <circle cx="178" cy="35" r="17" class="node" />
+  </g>
+</svg>

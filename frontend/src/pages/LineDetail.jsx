@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Link, useParams, useNavigate } from "react-router-dom";
 import api from "../api";
+import { PageSkeleton } from "../components/Skeleton";
 import { useAuth } from "../utilities/AuthProvider";
 import { canEdit } from "../utilities/roles";
 
@@ -49,7 +50,7 @@ export default function LineDetail() {
         }
     };
 
-    if (loading)  return <div className="page"><div className="empty-state"><p>Loading…</p></div></div>;
+    if (loading)  return <div className="page"><PageSkeleton rows={false} tiles={3} /></div>;
     if (err)      return <div className="page"><div className="empty-state"><p className="text-error">{err}</p></div></div>;
     if (!line)    return null;
 

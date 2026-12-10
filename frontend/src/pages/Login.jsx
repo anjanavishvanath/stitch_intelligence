@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "../utilities/AuthProvider";
+import needleImg from "../assets/brand/needle.webp";
+import logoMark from "../assets/brand/logo-mark.svg";
 
 
 export default function Login() {
@@ -35,10 +37,10 @@ export default function Login() {
     return (
         <div className="form-container">
             <div className="buffer-pane">
-                <img src="" alt="background" />
+                <img src={needleImg} alt="" />
             </div>
             <form onSubmit={onSubmit}>
-                <img src="" alt="logo" className="logo" />
+                <img src={logoMark} alt="Stitch Intelligence" className="logo" />
                 <div className="form-topic">
                     <h2>Welcome Back</h2>
                     <h3>Enter your credentials to access your account</h3>
@@ -71,4 +73,4 @@ export default function Login() {
             </form>
         </div> 
     );
-}
+}

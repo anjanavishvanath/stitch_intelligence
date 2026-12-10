@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import api from "../api";
+import { SkeletonCards } from "../components/Skeleton";
 import { useAuth } from "../utilities/AuthProvider";
 import { canEdit } from "../utilities/roles";
 
@@ -74,7 +75,7 @@ export default function LinesPage() {
 
                 <div className="grid-view">
                     {loading ? (
-                        <div className="empty-state"><p>Loading…</p></div>
+                        <SkeletonCards />
                     ) : lines.length === 0 ? (
                         <div className="empty-state">
                             <h3 className="empty-state__title">No lines yet</h3>

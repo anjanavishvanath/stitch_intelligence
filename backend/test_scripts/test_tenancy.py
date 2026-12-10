@@ -58,6 +58,15 @@ m = c.post("/api/machines", headers=H(a), json={"name": "M1"}); check("A create 
 mid = m.json["id"]
 check("B cannot read A machine", c.get(f"/api/machines/{mid}", headers=H(b)).status_code == 404)
 check("B cannot patch A machine", c.patch(f"/api/machines/{mid}", headers=H(b), json={"name": "pwn"}).status_code == 404)
+r = c.patch(f"/api/machines/{mid}", headers=H(a), json={"name": "  M1 Overlock ", "model": "Juki DDL-8700", "serial_number": "  "})
+check("A edit machine", r.status_code == 200 and r.json["name"] == "M1 Overlock" and r.json["model"] == "Juki DDL-8700" and r.json["serial_number"] is None, r.json)
+check("edit blank name refused", c.patch(f"/api/machines/{mid}", headers=H(a), json={"name": "  "}).status_code == 400)
+check("edit null name refused", c.patch(f"/api/machines/{mid}", headers=H(a), json={"name": None}).status_code == 400)
+check("edit bad max_rpm refused", c.patch(f"/api/machines/{mid}", headers=H(a), json={"max_rpm": "fast"}).status_code == 400)
+check("edit negative max_rpm refused", c.patch(f"/api/machines/{mid}", headers=H(a), json={"max_rpm": -5}).status_code == 400)
+check("edit no fields refused", c.patch(f"/api/machines/{mid}", headers=H(a), json={"org_id": 999}).status_code == 400)
+check("edit missing machine 404", c.patch("/api/machines/999999", headers=H(a), json={"name": "x"}).status_code == 404)
+check("edit kept after bad input", c.get(f"/api/machines/{mid}", headers=H(a)).json["name"] == "M1 Overlock")
 check("B cannot delete A machine", c.delete(f"/api/machines/{mid}", headers=H(b)).status_code == 404)
 check("B machine list empty", c.get("/api/machines", headers=H(b)).json["machines"] == [])
 l = c.post("/api/lines", headers=H(a), json={"name": "L1"}).json
@@ -70,6 +79,7 @@ c.post("/api/auth/accept-invite", json={"token": iv.json["token"], "email": "v@a
 v = login("v@acme.com", "password1").json["access"]
 check("viewer can read", c.get("/api/machines", headers=H(v)).status_code == 200)
 check("viewer cannot create", c.post("/api/machines", headers=H(v), json={"name": "x"}).status_code == 403)
+check("viewer cannot edit machine", c.patch(f"/api/machines/{mid}", headers=H(v), json={"name": "x"}).status_code == 403)
 check("viewer cannot invite", c.post("/api/org/invites", headers=H(v), json={"email": "q@acme.com", "role": "admin"}).status_code == 403)
 check("viewer cannot provision", c.post("/api/devices/provision", headers=H(v), json={"enrollment_id": "AA:BB:CC:DD:EE:01"}).status_code == 403)
 check("invite existing email refused", c.post("/api/org/invites", headers=H(a), json={"email": "b@beta.com", "role": "viewer"}).status_code == 409)
