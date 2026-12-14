@@ -14,6 +14,7 @@ idf_component_register(
         esp_http_client
         esp-tls
         mqtt
+        esp_app_format  # esp_app_get_elf_sha256 for one-shot forced reactivation
         # peripherals we now drive
         driver          # i2c_master + rmt (led_strip uses RMT under the hood)
         esp_lcd         # ST7789V + i80 bus + panel_io
