@@ -55,7 +55,7 @@ optional and strictly deferred until the analytics core is proven).
 - ✅ ST7789V 320×240 LCD over i80 8-bit parallel, LVGL v9
 - ✅ TSC2007 touch controller (Y-axis calibration applied)
 - ✅ TCA9534 I²C GPIO expander (buttons + LEDs)
-- ✅ PN532 NFC reader driver (reads UID; wiring into piece JSON = Phase 3.4)
+- ✅ PN532 NFC reader driver (reads UID; badge login + `operator_uid` in piece JSON shipped in 3.4)
 - ✅ WS2812 NeoPixel status indicator (boot / wifi / activating / idle /
   sewing / adjusting / finalizing / error)
 
@@ -100,7 +100,7 @@ optional and strictly deferred until the analytics core is proven).
   can't fall back to localhost.
 - 🔭 Run `fly deploy` for the backend from the same workflow after `migrate` succeeds.
 
-## Phase 3.4 — Operators + NFC attribution 🚧 code complete, deploying
+## Phase 3.4 — Operators + NFC attribution ✅ (verified on Fly + bench 2026-12-13)
 
 **Goal:** every piece in the DB carries an `operator_id`, so we can slice
 production by operator and compute per-operator efficiency.
@@ -109,18 +109,19 @@ Decided 2026-12-08: a badge tap logs in (replacing the previous operator); tappi
 same badge again does nothing; logout is an LCD button; 30 min without stitching
 auto-logs out; the piece belongs to the operator logged in when it started.
 
-- 🚧 **Firmware:** PN532 tap detection (card appearing, 2 empty polls to clear), operator
+- ✅ **Firmware:** PN532 tap detection (card appearing, 2 empty polls to clear), operator
   state in `state.c`, LCD "LOG OUT" button, blue LED flash on tap, `operator_uid` latched
-  at piece start and omitted when nobody is logged in. Needs bench test.
-- 🚧 **DB:** migration `002_operators` — `operators` table (one active holder per badge
+  at piece start and omitted when nobody is logged in. Bench-tested 2026-12-13.
+- ✅ **DB:** migration `002_operators` — `operators` table (one active holder per badge
   per org), `pieces.operator_id` (FK, SET NULL) + `pieces.operator_badge_uid`.
-- 🚧 **Ingestor:** snapshots `operator_id` from the badge within the device's org; invalid
+- ✅ **Ingestor:** snapshots `operator_id` from the badge within the device's org; invalid
   UIDs stored as NULL, never drop the piece. Old firmware unaffected.
-- 🚧 **API:** `/api/operators` list/create/detail/PATCH (no delete, deactivate instead),
+- ✅ **API:** `/api/operators` list/create/detail/PATCH (no delete, deactivate instead),
   `/api/operators/unknown-badges`, back-fill on registration. Covered by `test_tenancy.py`.
-- 🚧 **Frontend:** `OperatorsPage.jsx` (roster, unknown badges → register),
+- ✅ **Frontend:** `OperatorsPage.jsx` (roster, unknown badges → register),
   `OperatorDetail.jsx` (today's KPIs, per-machine vs others, hourly chart), current
   operator on Machines, operator on Sensors pieces.
+- ✅ Forced reactivation (`DEBUG_FORCE_REACTIVATION`) now wipes NVS once per build, so it can't burn an SLPT in a reboot loop.
 - 🔭 3.4b: operator **name** on the LCD (needs a backend → device MQTT topic + ACL).
 - 🔭 Operator sessions (login/logout events) for attended time — needed by Phase 4
   efficiency (standard minutes ÷ attended minutes). New events topic + ACL.

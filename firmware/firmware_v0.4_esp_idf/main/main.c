@@ -16,12 +16,14 @@
  * fires-on-rising-edge quirk. The main loop polls the PCNT counter every
  * PCNT_POLL_INTERVAL_MS and hands the delta to the state machine.
  *
- * To force re-activation (wipe our NVS namespace on boot), set
- * DEBUG_FORCE_REACTIVATION to 1, flash once, flip back to 0.
+ * To force re-activation: put a fresh SLPT in SLPT, set DEBUG_FORCE_REACTIVATION
+ * to 1 and flash. The wipe runs ONCE per firmware build (keyed on the app's ELF
+ * SHA-256), so after a successful activation and restart the device keeps its new
+ * credentials even if the flag is left at 1. Set it back to 0 when convenient.
  *
  * Dependencies (main/CMakeLists.txt REQUIRES):
  *   esp_driver_gpio esp_driver_pcnt esp_timer cjson esp_wifi nvs_flash
- *   esp_netif esp_event esp_http_client esp-tls mqtt
+ *   esp_netif esp_event esp_http_client esp-tls mqtt esp_app_format
  */
 
 #include <stdio.h>
@@ -46,6 +48,7 @@
 #include "esp_netif.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "esp_app_desc.h"         /* esp_app_get_elf_sha256: one-shot reactivation */
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "mqtt_client.h"
@@ -63,7 +66,7 @@
 /* ============================================================
  * DEBUG
  * ============================================================ */
-#define DEBUG_FORCE_REACTIVATION  0   /* 1 → wipe our NVS namespace on boot */
+#define DEBUG_FORCE_REACTIVATION  1   /* 1 → wipe our NVS namespace once per build */
 
 
 /* ============================================================
@@ -105,10 +108,13 @@
 /* ============================================================
  * 3. WiFi credentials
  * ============================================================ */
-// #define WIFI_SSID       "SLT_FIBRE"
-// #define WIFI_PASS       "Anji@123"
-#define WIFI_SSID       "Divor Automations"
-#define WIFI_PASS       "automations2021"
+#define WIFI_SSID       "SLT_FIBRE"
+#define WIFI_PASS       "Anji@123"
+// #define WIFI_SSID       "Divor Automations"
+// #define WIFI_PASS       "automations2021"
+// #define WIFI_SSID       "Anjana"
+// #define WIFI_PASS       "123456789"
+
 #define WIFI_MAX_RETRY  5
 
 
@@ -120,7 +126,7 @@
 
 /* Paste the 12-char SLPT from the dashboard's "Provision New Device" flow.
  * Single-use, expires in 10 minutes. Get a fresh one if activation returns 403. */
-#define SLPT             "23c53897d6f7"
+#define SLPT             "217ca0111912"
 
 
 /* ============================================================
@@ -129,6 +135,7 @@
 #define NVS_NS              "stitch_dev"
 #define NVS_K_ACTIVATED     "activated"    /* u8: 0/1 */
 #define NVS_K_MQTT_PASS     "mqtt_pass"    /* string */
+#define NVS_K_RESET_BUILD   "reset_build"  /* string: ELF SHA prefix of the build that last wiped */
 
 
 /* ============================================================
@@ -243,15 +250,32 @@ static bool wifi_wait_for_ip(TickType_t timeout_ticks)
 /* ============================================================
  * 8. NVS: our activation state
  * ============================================================ */
-static void nvs_factory_reset_stitch(void)
+/* DEBUG_FORCE_REACTIVATION: wipe our namespace, but only the first time THIS build
+ * boots. The wiping build's ELF SHA prefix is written back after the erase, so the
+ * restart that follows a successful activation finds it and keeps the new credentials.
+ * (Before this, every boot wiped NVS and re-sent the already-used SLPT → 403 loop.) */
+static void nvs_factory_reset_stitch_once(void)
 {
+    char build_id[17] = {0};
+    esp_app_get_elf_sha256(build_id, sizeof(build_id));   /* 16 hex chars + NUL */
+
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+
+    char   done_id[17] = {0};
+    size_t len         = sizeof(done_id);
+    if (nvs_get_str(h, NVS_K_RESET_BUILD, done_id, &len) == ESP_OK &&
+        strcmp(done_id, build_id) == 0) {
         nvs_close(h);
-        ESP_LOGW(TAG, "NVS namespace '%s' wiped", NVS_NS);
+        ESP_LOGI(TAG, "forced reactivation already done for build %s; keeping NVS", build_id);
+        return;
     }
+
+    nvs_erase_all(h);
+    nvs_set_str(h, NVS_K_RESET_BUILD, build_id);
+    nvs_commit(h);
+    nvs_close(h);
+    ESP_LOGW(TAG, "NVS namespace '%s' wiped (once, build %s)", NVS_NS, build_id);
 }
 
 static void nvs_load_activation(void)
@@ -844,11 +868,30 @@ void app_main(void)
     i2c_master_bus_handle_t i2c_bus = NULL;
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &i2c_bus));
 
-    /* Peripherals that don't need network up */
-    ESP_ERROR_CHECK(expander_init(i2c_bus));
-    ESP_ERROR_CHECK(nfc_init(i2c_bus));
-    nfc_start_task();
-    lcd_ui_start(i2c_bus);   /* spawns GUI task on core 1 */
+    /* Quick I²C scan — shows which addresses ACK, so a dead TCA9534 / PN532 /
+     * TSC2007 is visible in the log instead of just aborting activation. */
+    ESP_LOGI(TAG, "I2C scan:");
+    bool any_found = false;
+    for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+        if (i2c_master_probe(i2c_bus, addr, 50) == ESP_OK) {
+            ESP_LOGI(TAG, "  found device at 0x%02X", addr);
+            any_found = true;
+        }
+    }
+    if (!any_found) {
+        ESP_LOGW(TAG, "  NO devices answered — check SDA/SCL wiring, pull-ups, VCC");
+    }
+
+    /* Peripherals that don't need network up. These must NOT be fatal — a
+     * missing expander / NFC / LCD must not block the activation + MQTT path.
+     * The device still produces stitch counts without any of them. */
+    esp_err_t pe;
+    pe = expander_init(i2c_bus);
+    if (pe != ESP_OK) ESP_LOGW(TAG, "expander disabled (%s)", esp_err_to_name(pe));
+    pe = nfc_init(i2c_bus);
+    if (pe != ESP_OK) ESP_LOGW(TAG, "NFC disabled (%s)",      esp_err_to_name(pe));
+    else nfc_start_task();
+    lcd_ui_start(i2c_bus);   /* spawns GUI task on core 1; itself non-fatal */
 
     /* Format MAC-derived strings early — esp_read_mac works before wifi start. */
     uint8_t mac[6];
@@ -871,7 +914,7 @@ void app_main(void)
     }
 
 #if DEBUG_FORCE_REACTIVATION
-    nvs_factory_reset_stitch();
+    nvs_factory_reset_stitch_once();
 #endif
 
     /* Activation branch */

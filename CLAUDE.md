@@ -166,8 +166,10 @@ pre-3.4 firmware never sends it. The ingestor normalises it (strips spaces/colon
 uppercases) and stores NULL for anything that isn't 4-10 bytes of hex, without dropping
 the piece.
 
-To force re-provisioning: set `DEBUG_FORCE_REACTIVATION 1`, flash once,
-flip back to 0.
+To force re-provisioning: put a fresh SLPT in `SLPT`, set `DEBUG_FORCE_REACTIVATION 1`
+and flash. The NVS wipe runs once per firmware build (keyed on the ELF SHA-256, stored
+as `reset_build` in NVS), so the restart after a successful activation keeps the new
+credentials. Each SLPT is single-use: a rebuild needs a fresh one.
 
 ## Key backend flows
 
@@ -345,7 +347,7 @@ is the frozen original proposal and should not be edited.
 
 Headline: Phase 3 complete (machines, dashboard, lines + bottleneck
 detection). PCNT-based stitch counting shipped. **Phase 3.4 Operators +
-NFC is code-complete (migration 002) and being deployed/bench-tested**, feeding the Phase 4 efficiency-analytics core (standard
+NFC shipped (migration 002, verified 2026-12-13)**. Next: the Phase 4 efficiency-analytics core (standard
 times, operator/line efficiency, bottleneck trends). A maintenance module
 (Phase 5) is explicitly held until the analytics core is trusted in
 production.

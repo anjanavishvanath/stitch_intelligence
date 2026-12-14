@@ -22,8 +22,23 @@ esp_err_t expander_init(i2c_master_bus_handle_t bus)
     /* Config: 0x0F = P0..P3 inputs, P4..P7 outputs (matches reference wiring) */
     uint8_t config[2]      = { TCA9534_REG_CONFIG, 0x0F };
     uint8_t initial_out[2] = { TCA9534_REG_OUTPUT, 0x00 };
-    ESP_ERROR_CHECK(i2c_master_transmit(g_dev, config,      2, -1));
-    ESP_ERROR_CHECK(i2c_master_transmit(g_dev, initial_out, 2, -1));
+
+    err = i2c_master_transmit(g_dev, config, 2, -1);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "TCA9534 NACK on config write at 0x%02X (%s). "
+                      "Expander missing or wired wrong — buttons/LEDs disabled.",
+                 TCA9534_ADDR, esp_err_to_name(err));
+        i2c_master_bus_rm_device(g_dev);
+        g_dev = NULL;
+        return err;
+    }
+    err = i2c_master_transmit(g_dev, initial_out, 2, -1);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "TCA9534 NACK on initial-output write (%s)", esp_err_to_name(err));
+        i2c_master_bus_rm_device(g_dev);
+        g_dev = NULL;
+        return err;
+    }
     ESP_LOGI(TAG, "TCA9534 initialised at 0x%02X", TCA9534_ADDR);
     return ESP_OK;
 }

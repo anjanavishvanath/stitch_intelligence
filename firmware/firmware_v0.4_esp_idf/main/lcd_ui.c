@@ -180,8 +180,8 @@ static void ui_timer_cb(lv_timer_t *t)
     snprintf(buf, sizeof(buf), "SW: 0x%X", s.switch_mask);
     lv_label_set_text(lbl_switches, buf);
 
-    lv_label_set_text(lbl_wifi, s.wifi_connected ? "WiFi ✓" : "WiFi ×");
-    lv_label_set_text(lbl_mqtt, s.mqtt_connected ? "MQTT ✓" : "MQTT ×");
+    lv_label_set_text(lbl_wifi, "WiFi");
+    lv_label_set_text(lbl_mqtt, "MQTT");
     lv_obj_set_style_text_color(lbl_wifi,
         lv_color_hex(s.wifi_connected ? 0x4CAF50 : 0xFF5252), 0);
     lv_obj_set_style_text_color(lbl_mqtt,
@@ -209,12 +209,12 @@ static void build_dashboard(void)
     lv_obj_align(title, LV_ALIGN_LEFT_MID, 4, 0);
 
     lbl_wifi = lv_label_create(hdr);
-    lv_label_set_text(lbl_wifi, "WiFi ×");
+    lv_label_set_text(lbl_wifi, "WiFi");
     lv_obj_set_style_text_font(lbl_wifi, &lv_font_montserrat_14, 0);
     lv_obj_align(lbl_wifi, LV_ALIGN_RIGHT_MID, -60, 0);
 
     lbl_mqtt = lv_label_create(hdr);
-    lv_label_set_text(lbl_mqtt, "MQTT ×");
+    lv_label_set_text(lbl_mqtt, "MQTT");
     lv_obj_set_style_text_font(lbl_mqtt, &lv_font_montserrat_14, 0);
     lv_obj_align(lbl_mqtt, LV_ALIGN_RIGHT_MID, -4, 0);
 
