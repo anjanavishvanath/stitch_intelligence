@@ -34,6 +34,13 @@ migrations by CI. Roles: `stitch_migrator` owns the tables and runs migrations;
 **MQTT auth:** per-device username (MAC) + password issued at activation,
 stored in Mosquitto's `dynamic-security.json` on a persistent volume.
 Topic namespace: `stitch/device/<MAC>/pieces`.
+Each device has its own dynsec role `device-<MAC>` whose only ACL is
+`publishClientSend allow stitch/device/<MAC>/pieces`, so a device can't publish as another
+MAC (the ingestor trusts the MAC in the topic). `broker_admin.py` creates and assigns the
+role at activation and deletes it on revoke. Note: the dynsec plugin does **not** expand
+`%u`/`%c` in ACL topics (only the acl_file plugin does), hence one role per device.
+The ingestor client uses role `subscriber-all`. Existing devices were moved off the old
+shared `device` role with `backend/scripts/migrate_device_roles.py` (dry run, then `--apply`).
 
 ## Repository layout
 
@@ -52,7 +59,7 @@ Stitch_Intelligence/
 │   │   ├── device_helpers.py       # SLPT generation, activation, machine/line/station handlers
 │   │   ├── operator_helpers.py     # /api/operators handlers (CRUD, unknown badges, today's numbers)
 │   │   ├── badge_uid.py            # NFC badge UID normalising (shared by API + ingestor)
-│   │   └── broker_admin.py         # Mosquitto dynsec control client (createClient / setClientPassword)
+│   │   └── broker_admin.py         # Mosquitto dynsec control client (per-device client + role device-<MAC>)
 │   ├── scripts/
 │   │   └── create_platform_admin.py # One-off: create the platform admin (no HTTP route for this)
 │   └── fly.toml
@@ -327,17 +334,24 @@ fly machine start <id>
 - `SLPT_EXPIRY_MINUTES` (default 10)
 - `MQTT_BROKER_URL` (public broker address handed to devices at activation)
 - `MQTT_BROKER`, `MQTT_PORT`, `MQTT_TOPIC`, `MQTT_USER`, `MQTT_PASSWORD` (ingestor)
-- `DYNSEC_ADMIN_USER`, `DYNSEC_ADMIN_PASSWORD`, `DYNSEC_DEVICE_ROLE` (provisioning)
+- `DYNSEC_ADMIN_USER`, `DYNSEC_ADMIN_PASSWORD` (provisioning). `DYNSEC_DEVICE_ROLE`
+  (default `device`) now only names the legacy shared role that activation removes.
 - `CORS_ALLOWED_ORIGINS` (comma-separated; defaults to `*` if unset)
 - `INVITE_EXPIRY_HOURS` (default 72)
 
 **Frontend `.env`:**
 - `VITE_API_BASE_URL` (e.g. `https://stitch-backend.fly.dev`)
 
-**Firmware (compile-time in `main.c`):**
-- `WIFI_SSID`, `WIFI_PASS`
-- `ACTIVATION_URL`, `MQTT_BROKER_URI`
-- `SLPT` (fresh token from dashboard, single-use)
+**Firmware (compile-time):**
+- `main/secrets.h` (git-ignored; copy `main/secrets.example.h`): `WIFI_SSID`, `WIFI_PASS`,
+  `SLPT` (fresh token from dashboard, single-use). The build stops with `#error` if missing.
+- `main.c`: `ACTIVATION_URL`, `MQTT_BROKER_URI` (not secret)
+
+**Known gap (fix before Phase 4 numbers are trusted):** ingest is not idempotent and not
+loss-proof. QoS 1 can redeliver a piece (duplicate row), and pieces finished while MQTT is
+down are dropped by the firmware. Planned: firmware sends a per-boot id with `piece_seq`,
+`pieces` gets a unique key on (device_mac, boot_id, piece_seq) with `ON CONFLICT DO NOTHING`,
+and the firmware keeps a small resend buffer. See `scope/progress.md` "Data integrity".
 
 ## Current phase
 

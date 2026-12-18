@@ -122,12 +122,30 @@ auto-logs out; the piece belongs to the operator logged in when it started.
   `OperatorDetail.jsx` (today's KPIs, per-machine vs others, hourly chart), current
   operator on Machines, operator on Sensors pieces.
 - ✅ Forced reactivation (`DEBUG_FORCE_REACTIVATION`) now wipes NVS once per build, so it can't burn an SLPT in a reboot loop.
+- ✅ MQTT: per-device dynsec role `device-<MAC>` (publish only to its own pieces topic),
+  replacing the shared `device` role. Migration script `backend/scripts/migrate_device_roles.py`.
 - 🔭 3.4b: operator **name** on the LCD (needs a backend → device MQTT topic + ACL).
 - 🔭 Operator sessions (login/logout events) for attended time — needed by Phase 4
   efficiency (standard minutes ÷ attended minutes). New events topic + ACL.
 
 **Done when:** a piece arriving at the dashboard shows which operator sewed
 it, and the operators page can register / deactivate badges.
+
+---
+
+## Data integrity — before Phase 4 ⏭️
+
+Phase 4 efficiency numbers are only as good as the piece counts, so this goes first.
+
+- ⏭️ **Idempotent ingest:** MQTT QoS 1 is "at least once", so a piece can arrive twice
+  and is inserted twice today. Firmware adds a random per-boot id (`boot_id`) to the
+  piece JSON (optional key, old firmware still accepted); migration adds `pieces.boot_id`
+  + a unique index on (device_mac, boot_id, piece_seq); `insert_piece` uses
+  `ON CONFLICT DO NOTHING`.
+- ⏭️ **No lost pieces during MQTT outages:** firmware queues unsent pieces (RAM ring, later
+  NVS/flash) and resends on reconnect; the unique key above makes resends safe. Overlaps
+  with Phase 7 "store-and-forward".
+- 🔭 Operator sessions (login/logout events) for attended time, see Phase 3.4.
 
 ---
 
