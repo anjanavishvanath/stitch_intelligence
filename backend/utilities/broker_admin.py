@@ -2,7 +2,7 @@
 
 Used by `device_helpers.activate_device` to register a device's MQTT credentials
 at the broker the moment they're issued. Idempotent: re-running with the same
-MAC updates the password and re-asserts the role.
+MAC updates the password and re-asserts the device's own role (see register_device_client).
 
 Connects as the dynsec admin user (creds from Fly secrets) over Fly's private
 6PN network (MQTT_BROKER=stitch-mqtt.internal). Connection is short-lived per
@@ -11,6 +11,7 @@ call — opens, sends the batch, waits for the response, disconnects.
 
 import json
 import os
+import re
 import threading
 import uuid
 import paho.mqtt.client as mqtt
@@ -20,7 +21,9 @@ MQTT_BROKER = os.getenv("MQTT_BROKER", "stitch-mqtt.internal")
 MQTT_PORT = int(os.getenv("MQTT_PORT", 1883))
 DYNSEC_ADMIN_USER = os.getenv("DYNSEC_ADMIN_USER")
 DYNSEC_ADMIN_PASSWORD = os.getenv("DYNSEC_ADMIN_PASSWORD")
-DEFAULT_DEVICE_ROLE = os.getenv("DYNSEC_DEVICE_ROLE", "device")
+# Shared role every device used to get (ACL stitch/device/+/pieces). Removed from clients
+# by assign_device_role / scripts/migrate_device_roles.py; delete it once nobody holds it.
+LEGACY_SHARED_ROLE = os.getenv("DYNSEC_DEVICE_ROLE", "device")
 
 CONTROL_TOPIC = "$CONTROL/dynamic-security/v1"
 RESPONSE_TOPIC = "$CONTROL/dynamic-security/v1/response"
@@ -128,51 +131,107 @@ def _check_responses(responses: list, ignore_errors: dict | None = None) -> None
         raise BrokerAdminError(f"dynsec {cmd} failed: {err}")
 
 
-def register_device_client(mac: str, password: str, role: str | None = None) -> None:
-    """Idempotently register a device with the broker.
+# Mosquitto 2.0 dynsec does NOT expand %u / %c in ACL topics (only the acl_file plugin
+# does), so a shared role cannot say "your own topic". Each device gets its own role whose
+# single ACL is its own pieces topic. The legacy shared role is removed from the client.
+DEVICE_ROLE_PREFIX = "device-"
+_MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
 
-    Uses the MAC as the MQTT username (matches what activate_device returns to the device).
-    If the client already exists, only updates its password — the role assignment from
-    the original createClient is preserved.
 
-    Implementation note: we do createClient with inline `rolename` rather than a separate
-    addClientRole call, because Mosquitto's dynsec plugin sometimes returns "Internal error"
-    from addClientRole even when the role assignment actually succeeds, which makes that
-    response untrustworthy as a success signal.
+def device_role_name(mac: str) -> str:
+    return f"{DEVICE_ROLE_PREFIX}{mac}"
+
+
+def device_topic(mac: str) -> str:
+    return f"stitch/device/{mac}/pieces"
+
+
+def _check_mac(mac: str) -> None:
+    # Also guarantees no MQTT wildcard (+, #) or / can end up in the ACL topic.
+    if not _MAC_RE.match(mac or ""):
+        raise BrokerAdminError(f"Refusing to build an ACL for malformed MAC {mac!r}")
+
+
+def _client_roles(mac: str) -> list[str] | None:
+    """Role names held by a client, or None if the client doesn't exist."""
+    resp = _send_control([{"command": "getClient", "username": mac}])
+    r = next((x for x in resp.get("responses", []) if x.get("command") == "getClient"), {})
+    if r.get("error"):
+        if "not found" in r["error"].lower():
+            return None
+        raise BrokerAdminError(f"dynsec getClient failed: {r['error']}")
+    return [x.get("rolename") for x in r.get("data", {}).get("client", {}).get("roles", [])]
+
+
+def ensure_device_role(mac: str) -> str:
+    """Create (or reset) the per-device role allowing publish to its own pieces topic only."""
+    _check_mac(mac)
+    role = device_role_name(mac)
+    acl = {"acltype": "publishClientSend", "topic": device_topic(mac), "allow": True, "priority": 0}
+    resp = _send_control([{"command": "createRole", "rolename": role,
+                           "textname": f"Publish own pieces only ({mac})", "acls": [acl]}])
+    r = next((x for x in resp.get("responses", []) if x.get("command") == "createRole"), {})
+    if r.get("error"):
+        if "exist" not in r["error"].lower():
+            raise BrokerAdminError(f"dynsec createRole failed: {r['error']}")
+        # Role exists: make sure its ACL is there (idempotent; "already exists" is fine).
+        resp = _send_control([{"command": "addRoleACL", "rolename": role, **acl}])
+        _check_responses(resp.get("responses", []), ignore_errors={"addRoleACL": ["exist"]})
+    return role
+
+
+def assign_device_role(mac: str) -> None:
+    """Give an existing client its per-device role and drop the legacy shared role.
+
+    Verified with getClient afterwards: addClientRole has been seen to answer
+    "Internal error" while actually succeeding, so its response isn't trusted.
     """
-    role = role or DEFAULT_DEVICE_ROLE
+    role = ensure_device_role(mac)
+    _send_control([
+        {"command": "addClientRole", "username": mac, "rolename": role, "priority": -1},
+        {"command": "removeClientRole", "username": mac, "rolename": LEGACY_SHARED_ROLE},
+    ])
+    roles = _client_roles(mac)
+    if roles is None:
+        raise BrokerAdminError(f"dynsec client {mac} not found")
+    if role not in roles:
+        raise BrokerAdminError(f"dynsec client {mac} still lacks role {role}: {roles}")
 
-    # Single atomic command: create client AND assign role.
-    # createClient takes a `roles` array of {rolename, priority} objects, not a flat `rolename` string.
-    create_response = _send_control([
+
+def register_device_client(mac: str, password: str) -> None:
+    """Idempotently register a device with the broker (called at activation).
+
+    MQTT username = MAC (what activate_device returns to the device). The client gets only
+    its own role `device-<MAC>`, which may publish to stitch/device/<MAC>/pieces and nothing
+    else, so one leaked device password can't publish as another device. Re-activating an
+    existing client rotates its password and re-asserts the role.
+    """
+    role = ensure_device_role(mac)
+    resp = _send_control([
         {"command": "createClient", "username": mac, "password": password,
          "textname": f"Sewing device {mac}",
          "roles": [{"rolename": role, "priority": -1}]},
     ])
-
-    create_responses = create_response.get("responses", [])
-    create_resp = next((r for r in create_responses if r.get("command") == "createClient"), {})
-
-    # Happy path — new device.
-    if not create_resp.get("error"):
+    r = next((x for x in resp.get("responses", []) if x.get("command") == "createClient"), {})
+    if not r.get("error"):
         return
+    if "exist" not in r["error"].lower():
+        raise BrokerAdminError(f"dynsec createClient failed: {r['error']}")
 
-    # Idempotent path — device already exists; just rotate its password.
-    # Role was already assigned by the original createClient call, no need to touch it.
-    if "exists" in create_resp["error"].lower():
-        update_response = _send_control([
-            {"command": "setClientPassword", "username": mac, "password": password},
-        ])
-        _check_responses(update_response.get("responses", []))
-        return
-
-    raise BrokerAdminError(f"dynsec createClient failed: {create_resp['error']}")
+    # Existing client: rotate the password, then fix up its roles (may still hold the shared one).
+    resp = _send_control([{"command": "setClientPassword", "username": mac, "password": password}])
+    _check_responses(resp.get("responses", []))
+    assign_device_role(mac)
 
 
 def revoke_device_client(mac: str) -> None:
-    """Remove a device from the broker. Idempotent: silent if client is already gone."""
-    response = _send_control([{"command": "deleteClient", "username": mac}])
+    """Remove a device and its role from the broker. Idempotent: silent if already gone."""
+    response = _send_control([
+        {"command": "deleteClient", "username": mac},
+        {"command": "deleteRole", "rolename": device_role_name(mac)},
+    ])
     _check_responses(
         response.get("responses", []),
-        ignore_errors={"deleteClient": ["not found", "does not exist"]},
+        ignore_errors={"deleteClient": ["not found", "does not exist"],
+                       "deleteRole": ["not found", "does not exist"]},
     )

@@ -150,6 +150,7 @@ bpieces = c.get(f"/api/devices/{bdid}/pieces", headers=H(b)).json["pieces"]
 check("B piece goes to Bob, never Alice", bpieces[-1]["operator_id"] == bob, bpieces)
 detail = c.get(f"/api/operators/{alice}", headers=H(a)).json
 check("Alice today 1 piece", detail["today"]["pieces_today"] == 1 and detail["today"]["machines"][0]["machine_id"] == mid, detail)
+check("others excludes pieces with no operator", detail["today"]["machines"][0]["others_avg_cycle_time_ms"] is None, detail)
 mach = c.get("/api/machines", headers=H(a)).json["machines"]
 check("machine shows latest piece operator", mach[0]["latest_piece"]["piece_seq"] == 14 and mach[0]["current_operator"] is None, mach[0])
 ub = c.get("/api/operators/unknown-badges", headers=H(a)).json
@@ -170,6 +171,8 @@ check("reactivating Alice conflicts", c.patch(f"/api/operators/{alice}", headers
 insert_piece(MAC, piece(15, "04A1B2C3"))
 ap = {pp["piece_seq"]: pp for pp in c.get(f"/api/devices/{did}/pieces", headers=H(a)).json["pieces"]}
 check("reissued badge goes to Dilan, old piece keeps Alice", ap[15]["operator_id"] == od.json["id"] and ap[10]["operator_id"] == alice)
+am = c.get(f"/api/operators/{alice}", headers=H(a)).json["today"]["machines"][0]
+check("others = other logged-in operators only", am["others_avg_cycle_time_ms"] == 2000.0, am)
 mach = c.get("/api/machines", headers=H(a)).json["machines"]
 check("machine current operator", (mach[0]["current_operator"] or {}).get("name") == "Dilan", mach[0])
 check("active must be bool", c.patch(f"/api/operators/{alice}", headers=H(a), json={"active": "yes"}).status_code == 400)

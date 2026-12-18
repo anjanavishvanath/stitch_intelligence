@@ -16,7 +16,7 @@
  * fires-on-rising-edge quirk. The main loop polls the PCNT counter every
  * PCNT_POLL_INTERVAL_MS and hands the delta to the state machine.
  *
- * To force re-activation: put a fresh SLPT in SLPT, set DEBUG_FORCE_REACTIVATION
+ * To force re-activation: put a fresh SLPT in secrets.h, set DEBUG_FORCE_REACTIVATION
  * to 1 and flash. The wipe runs ONCE per firmware build (keyed on the app's ELF
  * SHA-256), so after a successful activation and restart the device keeps its new
  * credentials even if the flag is left at 1. Set it back to 0 when convenient.
@@ -106,14 +106,18 @@
 
 
 /* ============================================================
- * 3. WiFi credentials
+ * 3. WiFi credentials + SLPT
+ *    WIFI_SSID, WIFI_PASS and SLPT live in secrets.h (git-ignored).
+ *    Copy secrets.example.h to secrets.h and fill it in.
  * ============================================================ */
-#define WIFI_SSID       "SLT_FIBRE"
-#define WIFI_PASS       "Anji@123"
-// #define WIFI_SSID       "Divor Automations"
-// #define WIFI_PASS       "automations2021"
-// #define WIFI_SSID       "Anjana"
-// #define WIFI_PASS       "123456789"
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "main/secrets.h missing: copy main/secrets.example.h to main/secrets.h and fill it in"
+#endif
+#if !defined(WIFI_SSID) || !defined(WIFI_PASS) || !defined(SLPT)
+#error "secrets.h must define WIFI_SSID, WIFI_PASS and SLPT"
+#endif
 
 #define WIFI_MAX_RETRY  5
 
@@ -124,9 +128,7 @@
 #define ACTIVATION_URL   "https://stitch-backend.fly.dev/api/devices/activate"
 #define MQTT_BROKER_URI  "mqtt://213.188.218.253:1883"
 
-/* Paste the 12-char SLPT from the dashboard's "Provision New Device" flow.
- * Single-use, expires in 10 minutes. Get a fresh one if activation returns 403. */
-#define SLPT             "217ca0111912"
+/* SLPT (12-char single-use provisioning token) is defined in secrets.h. */
 
 
 /* ============================================================

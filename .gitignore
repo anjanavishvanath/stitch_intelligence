@@ -63,3 +63,6 @@ MANIFEST
 Thumbs.db
 firmware/*.zip
 firmware/*.rar
+
+# Firmware local secrets (WiFi, SLPT). Template: secrets.example.h
+firmware/**/main/secrets.h

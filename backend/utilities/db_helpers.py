@@ -1214,8 +1214,9 @@ def get_operator_for_org(operator_id: int, org_id: int) -> dict | None:
 def get_operator_today(operator_id: int, org_id: int) -> dict:
     """Today's numbers for one operator (org timezone): KPIs, hourly pieces, per-machine split.
 
-    Per machine, `others_avg_cycle_time_ms` is every other operator's average on the same machine
-    today - the fairest raw comparison until Phase 4 brings standard times.
+    Per machine, `others_avg_cycle_time_ms` is the average of pieces by OTHER logged-in
+    operators on the same machine today (None if there are none; pieces sewn with nobody
+    logged in are left out, since they say nothing about another operator) - the fairest raw comparison until Phase 4 brings standard times.
     """
     params = {"operator_id": operator_id, "org_id": org_id}
     with engine.connect() as conn:
@@ -1249,7 +1250,7 @@ def get_operator_today(operator_id: int, org_id: int) -> dict:
             SELECT t.machine_id, m.name AS machine_name,
                    COUNT(*) FILTER (WHERE t.operator_id = :operator_id)                      AS pieces,
                    AVG(t.total_cycle_time_ms) FILTER (WHERE t.operator_id = :operator_id)    AS avg_cycle_time_ms,
-                   AVG(t.total_cycle_time_ms) FILTER (WHERE t.operator_id IS DISTINCT FROM :operator_id)
+                   AVG(t.total_cycle_time_ms) FILTER (WHERE t.operator_id IS NOT NULL AND t.operator_id <> :operator_id)
                                                                                             AS others_avg_cycle_time_ms
             FROM today t
             JOIN machines m ON m.id = t.machine_id AND m.org_id = :org_id
