@@ -12,6 +12,14 @@ Operator options (Phase 3.4):
     --operator-uid "04 A1 B2 C3 "     old spaced format; the ingestor normalises it
     --operator-uid ZZZ                invalid; the ingestor logs it and stores NULL
 
+Data-integrity options (migration 003):
+    (default)          random `boot_id` per run + `sent_at_ms`, like current firmware
+    --legacy           neither key, exactly like firmware before 003 (no dedupe)
+    --boot-id N        fixed boot_id, e.g. to re-run and prove the ingestor ignores repeats
+    --duplicate        publish every piece twice (QoS 1 redelivery / resend): one row each
+    --age-sec N        pretend each piece was buffered N s before sending; received_at is
+                       backdated by N s (ingested_at stays the arrival time)
+
 Usage:
     pip install paho-mqtt
     python tools/device_simulator.py --mac AA:BB:CC:DD:EE:03 --password <mqtt_pass> \\
@@ -42,6 +50,13 @@ def parse_args() -> argparse.Namespace:
                    help="Badge UID(s) to send as operator_uid; comma-separated to rotate.")
     p.add_argument("--swap-every", type=int, default=5, help="Pieces per badge when rotating.")
     p.add_argument("--abandon-rate", type=float, default=0.05, help="Share of ABANDONED pieces.")
+    p.add_argument("--legacy", action="store_true",
+                   help="Omit boot_id and sent_at_ms (firmware before migration 003).")
+    p.add_argument("--boot-id", type=int, default=None,
+                   help="Fixed boot_id (0..4294967295); default random per run.")
+    p.add_argument("--duplicate", action="store_true", help="Publish every piece twice.")
+    p.add_argument("--age-sec", type=float, default=0.0,
+                   help="Send each piece as if it waited this long in the device's outbox.")
     return p.parse_args()
 
 
@@ -87,6 +102,9 @@ def main() -> None:
     args = parse_args()
     topic = f"stitch/device/{args.mac}/pieces"
     badges = [b for b in (args.operator_uid or "").split(",") if b] if args.operator_uid else []
+    boot_id = args.boot_id if args.boot_id is not None else random.getrandbits(32)
+    if not args.legacy:
+        print(f"[sim] boot_id={boot_id}", flush=True)
 
     client = mqtt.Client(client_id=f"simulator-{args.mac}")
     client.username_pw_set(args.mac, args.password)
@@ -130,10 +148,16 @@ def main() -> None:
         payload = {"device_mac": args.mac, **piece}
         if badges:
             payload["operator_uid"] = badges[((seq - 1) // max(1, args.swap_every)) % len(badges)]
-        info = client.publish(topic, json.dumps(payload), qos=1)
-        info.wait_for_publish(timeout=5)
+        if not args.legacy:
+            # Firmware order: boot_id is part of the piece, sent_at_ms is stamped at send time.
+            payload["boot_id"] = boot_id
+            payload["sent_at_ms"] = now_ms + int(args.age_sec * 1000)
+        for _ in range(2 if args.duplicate else 1):
+            info = client.publish(topic, json.dumps(payload), qos=1)
+            info.wait_for_publish(timeout=5)
         print(f"[sim] piece {seq:>4} {piece['status']:<9} cycle={piece['total_cycle_time_ms']:>6} ms"
-              f"  operator_uid={payload.get('operator_uid', '-')}", flush=True)
+              f"  operator_uid={payload.get('operator_uid', '-')}"
+              f"{'  x2' if args.duplicate else ''}", flush=True)
         last_done_ms = now_ms
     client.loop_stop()
     client.disconnect()

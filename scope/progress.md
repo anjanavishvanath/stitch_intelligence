@@ -133,18 +133,23 @@ it, and the operators page can register / deactivate badges.
 
 ---
 
-## Data integrity — before Phase 4 ⏭️
+## Data integrity — before Phase 4 🚧 (built 2026-12-18, deploy + bench pending)
 
 Phase 4 efficiency numbers are only as good as the piece counts, so this goes first.
+Proposal: https://claude.ai/artifact/XPeAgHHfmGycP2TLByjQqC
 
-- ⏭️ **Idempotent ingest:** MQTT QoS 1 is "at least once", so a piece can arrive twice
-  and is inserted twice today. Firmware adds a random per-boot id (`boot_id`) to the
-  piece JSON (optional key, old firmware still accepted); migration adds `pieces.boot_id`
-  + a unique index on (device_mac, boot_id, piece_seq); `insert_piece` uses
-  `ON CONFLICT DO NOTHING`.
-- ⏭️ **No lost pieces during MQTT outages:** firmware queues unsent pieces (RAM ring, later
-  NVS/flash) and resends on reconnect; the unique key above makes resends safe. Overlaps
-  with Phase 7 "store-and-forward".
+- 🚧 **Idempotent ingest:** firmware sends a random per-boot `boot_id` (optional key, old
+  firmware still accepted); migration `003_piece_idempotency` adds `pieces.boot_id`, a partial
+  unique index on (device_mac, boot_id, piece_seq) and `pieces.ingested_at`; `insert_piece`
+  uses `ON CONFLICT DO NOTHING`. Backend tests + local Mosquitto end-to-end pass.
+- 🚧 **No lost pieces during MQTT outages:** firmware RAM outbox (64 pieces / 48 KB) + publisher
+  task that removes a piece only after PUBACK. Pieces carry `sent_at_ms`, so `received_at`
+  is backdated to when the piece was sewn. Needs a bench test.
+- 🚧 **No lost pieces during ingestor restarts/deploys:** ingestor uses a persistent MQTT
+  session (fixed client id, clean_session=False, QoS 1) and retries DB connection errors;
+  broker `max_queued_messages 10000`.
+- 🔭 Flash-backed outbox so a reboot during an outage loses nothing (overlaps Phase 7
+  "store-and-forward").
 - 🔭 Operator sessions (login/logout events) for attended time, see Phase 3.4.
 
 ---

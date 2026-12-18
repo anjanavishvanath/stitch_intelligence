@@ -9,6 +9,13 @@ logged and stored as NULL, and never causes the piece to be dropped.
 
 Tolerant to malformed payloads and unknown topics: logs a warning and moves on.
 A bad message must never crash the ingestor; live deployments depend on it.
+
+No lost pieces across ingestor restarts: the client uses a FIXED client id with
+clean_session=False and subscribes at QoS 1, so the broker queues pieces for this session
+while the ingestor is down (deploys, crashes) and delivers them on reconnect. Only ONE
+process may use MQTT_CLIENT_ID at a time; a second one would keep kicking the first off.
+Duplicates (QoS 1 redelivery, firmware resends) are absorbed by insert_piece's unique key.
+A DB error that looks transient is retried a few times before the piece is given up.
 """
 
 import json
@@ -17,9 +24,12 @@ import re
 import time
 
 import paho.mqtt.client as mqtt
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from utilities.badge_uid import normalize_badge_uid
-from utilities.db_helpers import insert_piece
+from utilities.db_helpers import (
+    PIECE_DUPLICATE, PIECE_UNKNOWN_DEVICE, insert_piece,
+)
 
 # --- MQTT config ---
 MQTT_BROKER = os.getenv("MQTT_BROKER", "mqtt_broker")
@@ -27,28 +37,58 @@ MQTT_PORT = int(os.getenv("MQTT_PORT", 1883))
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "stitch/#")
 MQTT_USER = os.getenv("MQTT_USER")
 MQTT_PASSWORD = os.getenv("MQTT_PASSWORD")
+# Fixed id = persistent broker session. Must be unique to this one ingestor process.
+MQTT_CLIENT_ID = os.getenv("MQTT_CLIENT_ID", "stitch-ingestor")
+
+# Waits between DB attempts for one piece (total ~7 s, well inside the 60 s keepalive).
+DB_RETRY_DELAYS_SEC = (1, 2, 4)
 
 # stitch/device/<MAC>/pieces — capture the MAC
 PIECES_TOPIC_RE = re.compile(r"^stitch/device/([^/]+)/pieces$")
 
 
 def persist_piece(device_mac: str, payload: dict) -> None:
-    """Insert one piece. Never raises."""
+    """Insert one piece. Never raises.
+
+    Connection-level DB errors (Neon restart, network blip) are retried; anything else
+    (bad data) is logged once, because retrying would fail the same way.
+    """
     raw_uid = payload.get("operator_uid")
     if raw_uid is not None and normalize_badge_uid(raw_uid) is None:
         print(f"Ignoring invalid operator_uid from {device_mac}: {str(raw_uid)[:40]!r}", flush=True)
-    try:
-        if not insert_piece(device_mac.upper(), payload):
+    piece_ref = f"{device_mac} boot={payload.get('boot_id')} seq={payload.get('piece_seq')}"
+    for attempt in range(len(DB_RETRY_DELAYS_SEC) + 1):
+        try:
+            result = insert_piece(device_mac.upper(), payload)
+        except (OperationalError, InterfaceError) as e:
+            # Connection-level: DB restarting, network blip, dropped pooled connection.
+            if attempt < len(DB_RETRY_DELAYS_SEC):
+                delay = DB_RETRY_DELAYS_SEC[attempt]
+                print(f"DB unavailable for piece {piece_ref} ({e.__class__.__name__}); "
+                      f"retry in {delay}s", flush=True)
+                time.sleep(delay)
+                continue
+            print(f"PIECE LOST: DB unavailable after {attempt + 1} attempts, {piece_ref}: {e}",
+                  flush=True)
+            return
+        except Exception as e:  # noqa: BLE001
+            print(f"DB insert (piece) failed for {piece_ref}: {e}", flush=True)
+            return
+        if result == PIECE_DUPLICATE:
+            print(f"Duplicate piece ignored: {piece_ref}", flush=True)
+        elif result == PIECE_UNKNOWN_DEVICE:
             print(f"Dropped piece from unknown device {device_mac}", flush=True)
-    except Exception as e:  # noqa: BLE001
-        print(f"DB insert (piece) failed for {device_mac}: {e}", flush=True)
+        return
 
 
 def on_connect(client, userdata, flags, rc):
     if rc == 0:
-        print(f"Connected to MQTT broker at {MQTT_BROKER}:{MQTT_PORT}", flush=True)
-        client.subscribe(MQTT_TOPIC)
-        print(f"Subscribed to topic: {MQTT_TOPIC}", flush=True)
+        session = "resumed" if flags.get("session present") else "new"
+        print(f"Connected to MQTT broker at {MQTT_BROKER}:{MQTT_PORT} "
+              f"as {MQTT_CLIENT_ID} ({session} session)", flush=True)
+        # QoS 1: the broker queues pieces for this persistent session while we are offline.
+        client.subscribe(MQTT_TOPIC, qos=1)
+        print(f"Subscribed to topic: {MQTT_TOPIC} (QoS 1)", flush=True)
     else:
         print(f"Connect failed: result code {rc}", flush=True)
 
@@ -81,7 +121,7 @@ def on_message(client, userdata, msg):
 
 
 if __name__ == "__main__":
-    client = mqtt.Client()
+    client = mqtt.Client(client_id=MQTT_CLIENT_ID, clean_session=False)
     if MQTT_USER and MQTT_PASSWORD:
         client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
     else:

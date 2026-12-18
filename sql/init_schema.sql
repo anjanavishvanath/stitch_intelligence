@@ -194,10 +194,15 @@ CREATE TABLE IF NOT EXISTS pieces (
     segments              JSONB,
     received_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     operator_id           INTEGER   REFERENCES operators(id) ON DELETE SET NULL,  -- snapshot at ingest (Phase 3.4)
-    operator_badge_uid    TEXT                                                   -- raw badge from the piece JSON
+    operator_badge_uid    TEXT,                                                  -- raw badge from the piece JSON
+    boot_id               BIGINT,                         -- random per device boot (003); NULL from older firmware
+    ingested_at           TIMESTAMPTZ DEFAULT now()       -- when the row was written; received_at = estimated completion time
 );
 CREATE INDEX IF NOT EXISTS idx_pieces_org_recv     ON pieces (org_id,     received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_device_recv  ON pieces (device_mac, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_machine_recv ON pieces (machine_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_line_recv    ON pieces (line_id,    received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_operator_recv ON pieces (operator_id, received_at DESC);
+-- Idempotent ingest (003): one row per (device, boot, seq). Partial, so older firmware is unaffected.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pieces_device_boot_seq
+    ON pieces (device_mac, boot_id, piece_seq) WHERE boot_id IS NOT NULL;
