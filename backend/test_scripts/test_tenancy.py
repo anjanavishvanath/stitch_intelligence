@@ -19,7 +19,8 @@ print("script:", r.stdout.strip(), r.stderr.strip()[-300:])
 import utilities.device_helpers as dh
 dh.register_device_client = lambda mac, pw: None   # no broker in tests
 from main import app
-from utilities.db_helpers import insert_piece
+from utilities.db_helpers import insert_piece, engine, PIECE_INSERTED, PIECE_DUPLICATE, PIECE_UNKNOWN_DEVICE
+from sqlalchemy import text
 c = app.test_client()
 fails = []
 def check(name, cond, extra=""):
@@ -101,8 +102,8 @@ check("B cannot pair A device", c.post("/api/machines/{}/pair".format(c.post("/a
 check("A pair", c.post(f"/api/machines/{mid}/pair", headers=H(a), json={"device_id": did}).status_code == 200)
 
 # ingest
-check("insert piece", insert_piece(MAC, {"piece_seq": 1, "total_cycle_time_ms": 1000, "total_stitching_ms": 800, "status": "COMPLETED", "segments": []}))
-check("unknown MAC dropped", insert_piece("11:22:33:44:55:66", {"piece_seq": 1}) is False)
+check("insert piece", insert_piece(MAC, {"piece_seq": 1, "total_cycle_time_ms": 1000, "total_stitching_ms": 800, "status": "COMPLETED", "segments": []}) == PIECE_INSERTED)
+check("unknown MAC dropped", insert_piece("11:22:33:44:55:66", {"piece_seq": 1}) == PIECE_UNKNOWN_DEVICE)
 sa = c.get("/api/summary", headers=H(a)).json; sb = c.get("/api/summary", headers=H(b)).json
 check("A summary 1 piece", sa["pieces_today"] == 1 and sa["organization"] == "Acme Garments", sa)
 check("B summary 0", sb["pieces_today"] == 0, sb)
@@ -136,11 +137,11 @@ def piece(seq, uid=None):
     d = {"piece_seq": seq, "total_cycle_time_ms": 2000, "total_stitching_ms": 1500, "status": "COMPLETED", "segments": []}
     if uid is not None: d["operator_uid"] = uid
     return d
-check("A piece old spaced badge format", insert_piece(MAC, piece(10, "04 a1 b2 c3 ")))
-check("B piece same badge", insert_piece(MAC_B, piece(11, "04A1B2C3")))
-check("A piece unknown badge", insert_piece(MAC, piece(12, "0499AABB")))
-check("A piece invalid badge still stored", insert_piece(MAC, piece(13, "not-a-badge")))
-check("A piece no operator key", insert_piece(MAC, piece(14)))
+check("A piece old spaced badge format", insert_piece(MAC, piece(10, "04 a1 b2 c3 ")) == PIECE_INSERTED)
+check("B piece same badge", insert_piece(MAC_B, piece(11, "04A1B2C3")) == PIECE_INSERTED)
+check("A piece unknown badge", insert_piece(MAC, piece(12, "0499AABB")) == PIECE_INSERTED)
+check("A piece invalid badge still stored", insert_piece(MAC, piece(13, "not-a-badge")) == PIECE_INSERTED)
+check("A piece no operator key", insert_piece(MAC, piece(14)) == PIECE_INSERTED)
 ap = {pp["piece_seq"]: pp for pp in c.get(f"/api/devices/{did}/pieces", headers=H(a)).json["pieces"]}
 check("A piece attributed to Alice", ap[10]["operator_id"] == alice and ap[10]["operator_name"] == "Alice", ap.get(10))
 check("unknown badge kept raw, no operator", ap[12]["operator_id"] is None and ap[12]["operator_badge_uid"] == "0499AABB")
@@ -177,6 +178,41 @@ mach = c.get("/api/machines", headers=H(a)).json["machines"]
 check("machine current operator", (mach[0]["current_operator"] or {}).get("name") == "Dilan", mach[0])
 check("active must be bool", c.patch(f"/api/operators/{alice}", headers=H(a), json={"active": "yes"}).status_code == 400)
 check("no DELETE route", c.delete(f"/api/operators/{alice}", headers=H(a)).status_code == 405)
+
+# idempotent ingest + backdating (003)
+def rows(sql, **kw):
+    with engine.connect() as conn:
+        return conn.execute(text(sql), kw).fetchall()
+def ipiece(seq, boot=None, sent=None, done=100000):
+    d = {"piece_seq": seq, "piece_completed_at_ms": done, "total_cycle_time_ms": 2000, "status": "COMPLETED", "segments": []}
+    if boot is not None: d["boot_id"] = boot
+    if sent is not None: d["sent_at_ms"] = sent
+    return d
+check("new piece with boot_id", insert_piece(MAC, ipiece(100, boot=0xDEADBEEF)) == PIECE_INSERTED)
+check("same boot+seq is duplicate", insert_piece(MAC, ipiece(100, boot=0xDEADBEEF)) == PIECE_DUPLICATE)
+check("same seq, new boot inserted", insert_piece(MAC, ipiece(100, boot=1)) == PIECE_INSERTED)
+check("same boot+seq on another device inserted", insert_piece(MAC_B, ipiece(100, boot=0xDEADBEEF)) == PIECE_INSERTED)
+n = rows("SELECT count(*) FROM pieces WHERE device_mac = :m AND piece_seq = 100", m=MAC)[0][0]
+check("one row per (device, boot, seq)", n == 2, n)
+insert_piece(MAC, ipiece(101)); insert_piece(MAC, ipiece(101))
+n = rows("SELECT count(*) FROM pieces WHERE device_mac = :m AND piece_seq = 101", m=MAC)[0][0]
+check("old firmware (no boot_id) unchanged: 2 rows", n == 2, n)
+for seq, boot in ((102, -1), (103, 2**32), (104, "abc"), (105, True), (106, 12.5)):
+    check(f"bad boot_id {boot!r} stored as NULL", insert_piece(MAC, ipiece(seq, boot=boot)) == PIECE_INSERTED
+          and rows("SELECT boot_id FROM pieces WHERE device_mac = :m AND piece_seq = :s", m=MAC, s=seq)[0][0] is None)
+def age_sec(seq):
+    return rows("SELECT EXTRACT(EPOCH FROM ingested_at - received_at) FROM pieces WHERE device_mac = :m AND piece_seq = :s",
+                m=MAC, s=seq)[0][0]
+insert_piece(MAC, ipiece(110, boot=7, sent=100000 + 600000))
+check("600 s old piece backdated ~10 min", abs(float(age_sec(110)) - 600) < 5, age_sec(110))
+insert_piece(MAC, ipiece(111, boot=7, sent=100000))
+check("fresh piece at arrival", abs(float(age_sec(111))) < 5, age_sec(111))
+insert_piece(MAC, ipiece(112, boot=7, sent=50000))
+check("negative age falls back to now", abs(float(age_sec(112))) < 5, age_sec(112))
+insert_piece(MAC, ipiece(113, boot=7, sent=100000 + 25 * 3600 * 1000))
+check(">24 h age falls back to now", abs(float(age_sec(113))) < 5, age_sec(113))
+insert_piece(MAC, ipiece(114))
+check("old firmware: received_at = ingested_at", abs(float(age_sec(114))) < 5, age_sec(114))
 
 # users
 users = c.get("/api/org/users", headers=H(a)).json["users"]

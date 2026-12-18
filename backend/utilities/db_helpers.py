@@ -565,15 +565,57 @@ def get_org_hourly_throughput(org_id: int) -> list:
 # ============================================================
 # Ingest (called by mqtt_ingestor.py)
 # ============================================================
-def insert_piece(device_mac: str, p: dict) -> bool:
+# insert_piece results
+PIECE_INSERTED = "inserted"
+PIECE_DUPLICATE = "duplicate"            # same (device_mac, boot_id, piece_seq) already stored
+PIECE_UNKNOWN_DEVICE = "unknown_device"  # MAC has no devices row; piece dropped
+
+# A piece's age (sent_at_ms - piece_completed_at_ms) is only trusted within this window.
+# Outside it (clock oddities, a tampered device) the piece is timed at arrival, as before.
+MAX_PIECE_AGE_MS = 24 * 60 * 60 * 1000
+
+
+def _uint32_or_none(v):
+    """JSON number that is a whole number in 0..2^32-1, else None (never raises)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if isinstance(v, int) and 0 <= v <= 0xFFFFFFFF:
+        return v
+    return None
+
+
+def piece_age_ms(p: dict):
+    """How long ago the piece was completed, from the firmware's own uptime clock.
+
+    Needs both `sent_at_ms` (uptime when this copy was sent) and `piece_completed_at_ms`
+    (same boot, same clock). Older firmware never sends `sent_at_ms` -> None (= now).
+    """
+    sent = _uint32_or_none(p.get("sent_at_ms"))
+    done = _uint32_or_none(p.get("piece_completed_at_ms"))
+    if sent is None or done is None:
+        return None
+    age = sent - done
+    return age if 0 <= age <= MAX_PIECE_AGE_MS else None
+
+
+def insert_piece(device_mac: str, p: dict) -> str:
     """Insert one piece, snapshotting org_id, machine_id, line_id and operator_id at ingest.
 
     operator_id is the ACTIVE operator in the device's own org holding the piece's badge
     (`operator_uid`, optional - older firmware never sends it). The raw badge is kept in
     operator_badge_uid even when no operator holds it, so unknown badges can be registered later.
 
-    Returns False (nothing inserted) if the MAC has no devices row - e.g. a device that was
-    removed, or a client publishing under a MAC nobody activated.
+    Idempotent for firmware that sends `boot_id`: (device_mac, boot_id, piece_seq) is unique,
+    so a QoS 1 redelivery or a firmware resend returns PIECE_DUPLICATE and changes nothing.
+    Pieces without boot_id (older firmware) are inserted every time, as before.
+
+    received_at is the estimated completion time: arrival minus the piece's age when the
+    firmware sends `sent_at_ms`, else arrival. ingested_at (column default) is the arrival.
+
+    Returns PIECE_INSERTED, PIECE_DUPLICATE or PIECE_UNKNOWN_DEVICE (the MAC has no devices
+    row - e.g. a device that was removed, or a client publishing under a MAC nobody activated).
     """
     with engine.begin() as conn:
         r = conn.execute(text('''
@@ -585,7 +627,8 @@ def insert_piece(device_mac: str, p: dict) -> bool:
                 total_stitches, avg_stitch_hz,
                 adjustment_count, trim_and_wipe_time_ms,
                 status, segments,
-                operator_id, operator_badge_uid
+                operator_id, operator_badge_uid,
+                boot_id, received_at
             )
             SELECT
                 d.org_id, d.device_mac, d.machine_id, ls.line_id, :piece_seq,
@@ -595,12 +638,15 @@ def insert_piece(device_mac: str, p: dict) -> bool:
                 :total_stitches, :avg_stitch_hz,
                 :adjustment_count, :trim_and_wipe_time_ms,
                 :status, CAST(:segments AS JSONB),
-                o.id, CAST(:badge_uid AS TEXT)
+                o.id, CAST(:badge_uid AS TEXT),
+                CAST(:boot_id AS BIGINT),
+                now() - COALESCE(CAST(:age_ms AS BIGINT), 0) * INTERVAL '1 millisecond'
             FROM devices d
             LEFT JOIN line_stations ls ON ls.machine_id = d.machine_id
             LEFT JOIN operators o
                    ON o.org_id = d.org_id AND o.badge_uid = :badge_uid AND o.active
             WHERE d.device_mac = :device_mac
+            ON CONFLICT DO NOTHING
         '''), {
             "device_mac":            device_mac,
             "piece_seq":             p.get("piece_seq"),
@@ -617,8 +663,16 @@ def insert_piece(device_mac: str, p: dict) -> bool:
             "status":                p.get("status"),
             "segments":              json.dumps(p.get("segments", [])),
             "badge_uid":             normalize_badge_uid(p.get("operator_uid")),
+            "boot_id":               _uint32_or_none(p.get("boot_id")),
+            "age_ms":                piece_age_ms(p),
         })
-        return r.rowcount > 0
+        if r.rowcount > 0:
+            return PIECE_INSERTED
+        # Nothing inserted: either the MAC is unknown or the unique key already exists.
+        # Only this rare path pays for the second query.
+        known = conn.execute(text("SELECT 1 FROM devices WHERE device_mac = :device_mac"),
+                             {"device_mac": device_mac}).first()
+        return PIECE_DUPLICATE if known else PIECE_UNKNOWN_DEVICE
 
 
 # ============================================================

@@ -25,7 +25,10 @@ Everything runs on **Fly.io** as three separate apps sharing a region:
 `machines`, `devices`, `lines`, `line_stations`, `operators`, `pieces`. No TimescaleDB — plain
 Postgres. Every org-owned table carries `org_id` (FK to `organizations`). Pieces are
 indexed on `(org_id | device_mac | machine_id | line_id | operator_id, received_at DESC)`,
-with FK `ON DELETE SET NULL` for the machine/line/operator snapshots. Neon is changed **only** by dbmate
+with FK `ON DELETE SET NULL` for the machine/line/operator snapshots. `pieces.received_at` is
+the time axis for every query and means "when the piece was completed" (backdated at ingest
+when the firmware held it back, see "Piece ingest"); `pieces.ingested_at` is the real arrival
+time. Pieces have a partial unique key `(device_mac, boot_id, piece_seq) WHERE boot_id IS NOT NULL`. Neon is changed **only** by dbmate
 migrations in `sql/migrations/`, applied by GitHub Actions (see "Database migrations").
 `sql/init_schema.sql` is the full-schema snapshot for local Docker, kept equal to the
 migrations by CI. Roles: `stitch_migrator` owns the tables and runs migrations;
@@ -51,7 +54,7 @@ Stitch_Intelligence/
 │   └── db-preview-cleanup.yml      # deletes the PR's Neon branch on close
 ├── backend/
 │   ├── main.py                     # Flask entry, routes, CORS
-│   ├── mqtt_ingestor.py            # Separate process; subscribes `#`, snapshots machine_id/line_id into pieces at ingest
+│   ├── mqtt_ingestor.py            # Separate process; persistent session (fixed client id, QoS 1), subscribes `#`, snapshots machine_id/line_id into pieces
 │   ├── utilities/
 │   │   ├── auth_helpers.py         # JWT (access 15min, refresh 7d), bcrypt, invite accept, org_required / platform_admin_required guards
 │   │   ├── org_helpers.py          # Platform admin: orgs. Org admin: invites, users, roles
@@ -91,10 +94,11 @@ Stitch_Intelligence/
 │   └── fly.toml
 ├── firmware/
 │   ├── firmware_v0.4_esp_idf/      # Production firmware
-│   │   └── main/hardware_config.h  # PCB pinout — single source of truth
+│   │   ├── main/hardware_config.h  # PCB pinout — single source of truth
+│   │   └── main/piece_outbox.c     # RAM queue of pieces awaiting the broker's PUBACK
 │   └── pulse_test/                 # Isolated PCNT pulse-counter for bench debugging
 ├── tools/
-│   └── device_simulator.py         # Publishes piece JSON like the firmware (--operator-uid for badges)
+│   └── device_simulator.py         # Publishes piece JSON like the firmware (--operator-uid, --duplicate, --age-sec, --legacy)
 └── sql/
     ├── migrations/                 # dbmate migrations, NNN_name.sql — the only way Neon changes
     ├── init_schema.sql             # full-schema snapshot for local Docker; must match migrations (CI-checked)
@@ -114,7 +118,10 @@ with `idf.py`. `main.c` boot sequence:
 3. Arm the **PCNT peripheral** for the stitch pulse (hardware edge counter
    with a 1 µs nanosecond glitch filter — no ISR, no software debounce).
 4. Attach ISRs for foot / trim / wiper buttons (20 ms debounce in ISR).
-5. Run the segmentation state machine; publish each piece.
+5. Run the segmentation state machine; push each piece into the RAM outbox. A publisher
+   task (core 0) sends the oldest queued piece at QoS 1, stamps `sent_at_ms`, and removes it
+   only after the broker's PUBACK (10 s timeout, then resend). Outbox: 64 pieces / 48 KB,
+   drops the oldest when full; a reboot loses what is still queued.
 
 **Peripherals on shared I²C bus:**
 
@@ -147,6 +154,7 @@ Piece JSON schema (published QoS 1 on `stitch/device/<MAC>/pieces`):
 ```json
 {
   "device_mac": "AA:BB:CC:DD:EE:FF",
+  "boot_id": 2864434397,
   "piece_seq": 42,
   "piece_started_at_ms": 123456,
   "piece_completed_at_ms": 134567,
@@ -164,9 +172,17 @@ Piece JSON schema (published QoS 1 on `stitch/device/<MAC>/pieces`):
     {"segment_index": 1, "type": "stitch", "stitch_count": 320, "duration_ms": 5000, "avg_hz": 64.0},
     {"segment_index": 2, "type": "adjust", "duration_ms": 2000},
     {"segment_index": 3, "type": "stitch", "stitch_count": 220, "duration_ms": 3500, "avg_hz": 62.9}
-  ]
+  ],
+  "sent_at_ms": 734600
 }
 ```
+
+`boot_id` and `sent_at_ms` (migration 003) are optional; firmware before them sends neither
+and is ingested exactly as before (no dedupe, timed at arrival). `boot_id` is a random uint32
+drawn once per boot (`esp_random()` after WiFi is up); `piece_seq` restarts at 1 every boot,
+so `(device_mac, boot_id, piece_seq)` identifies a piece. `sent_at_ms` is the uptime when this
+copy was sent (appended by the publisher task, so a resend has a later value); the ingestor
+uses `sent_at_ms - piece_completed_at_ms` as the piece's age.
 
 `operator_uid` (Phase 3.4) is optional: firmware omits it when nobody is logged in, and
 pre-3.4 firmware never sends it. The ingestor normalises it (strips spaces/colons,
@@ -212,6 +228,19 @@ if refresh fails.
    org (refusing a MAC owned by another org), issues MQTT username/password via
    Mosquitto Dynamic Security, returns `mqtt_pass`. The MQTT password is not stored
    in Postgres. Re-provisioning a MAC is only possible from the org that owns it.
+
+**Piece ingest (idempotent, loss-tolerant).** `insert_piece` returns `inserted`,
+`duplicate` or `unknown_device`. It inserts with `ON CONFLICT DO NOTHING` against the unique
+key `(device_mac, boot_id, piece_seq)` (partial, `boot_id IS NOT NULL`), so a QoS 1 redelivery
+or a firmware resend is ignored. `received_at = now() - age` when the piece's age (from
+`sent_at_ms`) is between 0 and 24 h, else `now()`; `ingested_at` defaults to `now()`. A bad
+`boot_id` (not a whole number in 0..2^32-1) is stored as NULL, never dropping the piece. The
+ingestor connects with a fixed client id (`MQTT_CLIENT_ID`, default `stitch-ingestor`),
+`clean_session=False` and subscribes at QoS 1, so Mosquitto queues pieces for it while it is
+down (`max_queued_messages 10000` in `mosquitto.fly.conf`). Only one process may use that
+client id. Connection-level DB errors are retried 3 times (1, 2, 4 s) before a piece is
+logged as `PIECE LOST`. Known limits: the firmware outbox is RAM only; the uptime clock is
+uint32 ms, so ages across its 49.7-day wrap fall back to arrival time.
 
 **Machine ↔ device pairing.** Devices can be paired to one machine
 (`devices.machine_id` FK, unique). The ingestor (`db_helpers.insert_piece`)
@@ -334,6 +363,8 @@ fly machine start <id>
 - `SLPT_EXPIRY_MINUTES` (default 10)
 - `MQTT_BROKER_URL` (public broker address handed to devices at activation)
 - `MQTT_BROKER`, `MQTT_PORT`, `MQTT_TOPIC`, `MQTT_USER`, `MQTT_PASSWORD` (ingestor)
+- `MQTT_CLIENT_ID` (ingestor, default `stitch-ingestor`): fixed id of its persistent broker
+  session. Must be unique: never run two ingestors with the same id.
 - `DYNSEC_ADMIN_USER`, `DYNSEC_ADMIN_PASSWORD` (provisioning). `DYNSEC_DEVICE_ROLE`
   (default `device`) now only names the legacy shared role that activation removes.
 - `CORS_ALLOWED_ORIGINS` (comma-separated; defaults to `*` if unset)
@@ -347,11 +378,8 @@ fly machine start <id>
   `SLPT` (fresh token from dashboard, single-use). The build stops with `#error` if missing.
 - `main.c`: `ACTIVATION_URL`, `MQTT_BROKER_URI` (not secret)
 
-**Known gap (fix before Phase 4 numbers are trusted):** ingest is not idempotent and not
-loss-proof. QoS 1 can redeliver a piece (duplicate row), and pieces finished while MQTT is
-down are dropped by the firmware. Planned: firmware sends a per-boot id with `piece_seq`,
-`pieces` gets a unique key on (device_mac, boot_id, piece_seq) with `ON CONFLICT DO NOTHING`,
-and the firmware keeps a small resend buffer. See `scope/progress.md` "Data integrity".
+**Known gap:** the firmware outbox is RAM only, so pieces still queued at a reboot or power
+cut are lost. A flash-backed outbox is planned (see `scope/progress.md` "Data integrity").
 
 ## Current phase
 

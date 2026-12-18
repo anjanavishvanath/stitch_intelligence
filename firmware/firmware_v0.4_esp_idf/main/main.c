@@ -9,7 +9,13 @@
  *      - Yes → init MQTT with (username=MAC, password=nvs.mqtt_pass).
  *   3. Arm the PCNT peripheral for the stitch pulse, set up ISRs for the
  *      foot/trim/wiper buttons, run the segmentation state machine, and
- *      publish each completed piece as JSON on `stitch/device/<MAC>/pieces`.
+ *      queue each completed piece; a publisher task sends it as JSON on
+ *      `stitch/device/<MAC>/pieces` (QoS 1) and keeps it until the broker acks it.
+ *
+ * Data integrity: every piece carries `boot_id` (random per boot) + `piece_seq`, so the
+ * ingestor can ignore repeats, and `sent_at_ms` (uptime at the moment of sending), so a
+ * piece held back during an outage is still placed at the time it was sewn. Pieces wait
+ * in a RAM outbox (piece_outbox.c) while MQTT is down; a reboot loses what is queued.
  *
  * Stitch counting uses the ESP32-S3 PCNT peripheral with its built-in
  * nanosecond glitch filter — no ISR, no software debounce, no NEGEDGE-
@@ -42,6 +48,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
+#include "esp_random.h"           /* esp_random: boot_id (true RNG once the radio is on) */
 #include "esp_mac.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -61,12 +68,13 @@
 #include "nfc.h"               /* PN532 reader */
 #include "indicator.h"         /* NeoPixel status LED */
 #include "lcd_ui.h"            /* LCD + LVGL + touch */
+#include "piece_outbox.h"      /* RAM queue of pieces awaiting PUBACK */
 
 
 /* ============================================================
  * DEBUG
  * ============================================================ */
-#define DEBUG_FORCE_REACTIVATION  1   /* 1 → wipe our NVS namespace once per build */
+#define DEBUG_FORCE_REACTIVATION  0   /* 1 → wipe our NVS namespace once per build */
 
 
 /* ============================================================
@@ -166,6 +174,16 @@ static EventGroupHandle_t   mqtt_event_group;
 
 static int                       s_wifi_retry_num = 0;
 static esp_mqtt_client_handle_t  mqtt_client      = NULL;
+
+/* Random per boot (drawn after WiFi is up). With piece_seq it identifies a piece, so the
+ * ingestor can drop repeats; piece_seq alone restarts at 1 every boot. */
+static uint32_t                  boot_id_g        = 0;
+
+/* Publisher task: sends the outbox's oldest piece, waits for its PUBACK. */
+#define PUBACK_TIMEOUT_MS        10000
+#define PUBACK_ABORT             (-1)     /* sent on disconnect: stop waiting */
+static QueueHandle_t             puback_queue     = NULL;   /* int msg_id, from the MQTT handler */
+static TaskHandle_t              publisher_task_h = NULL;
 
 /* PCNT handle + last-read snapshot. Populated by pcnt_stitch_init(),
  * consumed by the main loop's poll block. */
@@ -428,13 +446,18 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
         state_set_mqtt(true);
         xEventGroupSetBits(mqtt_event_group, MQTT_CONNECTED_BIT);
         break;
-    case MQTT_EVENT_DISCONNECTED:
+    case MQTT_EVENT_DISCONNECTED: {
         ESP_LOGW(TAG_MQTT, "disconnected");
         state_set_mqtt(false);
         xEventGroupClearBits(mqtt_event_group, MQTT_CONNECTED_BIT);
+        int abort_id = PUBACK_ABORT;   /* a PUBACK for the piece in flight won't come now */
+        if (puback_queue) xQueueSend(puback_queue, &abort_id, 0);
         break;
+    }
     case MQTT_EVENT_PUBLISHED:
+        /* QoS 1 PUBACK: the broker has the piece. Hand the id to the publisher task. */
         ESP_LOGD(TAG_MQTT, "publish ack (msg_id=%d)", event->msg_id);
+        if (puback_queue) xQueueSend(puback_queue, &event->msg_id, 0);
         break;
     case MQTT_EVENT_ERROR:
         ESP_LOGE(TAG_MQTT, "error: type=%d", event->error_handle->error_type);
@@ -476,18 +499,71 @@ static void mqtt_start(void)
     }
 }
 
-static void publish_piece(const char *json, size_t len)
+static inline uint32_t millis(void);
+
+/* Sends queued pieces one at a time, oldest first, and removes each only after the
+ * broker's PUBACK. On a timeout or disconnect the same piece is sent again later; the
+ * ingestor ignores the repeat (same boot_id + piece_seq). Runs on core 0; LVGL is on core 1. */
+static void publisher_task(void *arg)
+{
+    static char buf[PIECE_OUTBOX_MAX_PIECE + 40];   /* piece + ,"sent_at_ms":4294967295} */
+
+    for (;;) {
+        xEventGroupWaitBits(mqtt_event_group, MQTT_CONNECTED_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
+
+        size_t   len = 0;
+        uint32_t id  = 0;
+        if (!piece_outbox_peek_copy(buf, PIECE_OUTBOX_MAX_PIECE + 1, &len, &id)) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));   /* woken by emit_piece */
+            continue;
+        }
+
+        /* Stamp the send time: replace the closing '}' with ,"sent_at_ms":N} */
+        len--;
+        len += snprintf(buf + len, sizeof(buf) - len, ",\"sent_at_ms\":%lu}",
+                        (unsigned long)millis());
+
+        xQueueReset(puback_queue);   /* forget acks/aborts from earlier attempts */
+        int msg_id = esp_mqtt_client_publish(mqtt_client, mqtt_topic, buf, (int)len, 1, 0);
+        if (msg_id < 0) {
+            ESP_LOGW(TAG_MQTT, "publish failed; retrying in 1 s");
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        bool       acked    = false;
+        TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(PUBACK_TIMEOUT_MS);
+        for (;;) {
+            TickType_t now = xTaskGetTickCount();
+            if ((int32_t)(deadline - now) <= 0) break;
+            int got;
+            if (xQueueReceive(puback_queue, &got, deadline - now) != pdTRUE) break;
+            if (got == msg_id)       { acked = true; break; }
+            if (got == PUBACK_ABORT) break;
+        }
+
+        if (acked) {
+            piece_outbox_pop(id);
+            ESP_LOGI(TAG_MQTT, "piece acked (msg_id=%d, %u bytes, %u still queued)",
+                     msg_id, (unsigned)len, (unsigned)piece_outbox_count());
+        } else {
+            ESP_LOGW(TAG_MQTT, "no PUBACK for msg_id=%d; will resend", msg_id);
+        }
+    }
+}
+
+static void publisher_start(void)
 {
     if (mqtt_client == NULL) {
-        ESP_LOGW(TAG_MQTT, "no client; piece not published");
+        ESP_LOGE(TAG_MQTT, "no MQTT client; pieces will only be queued");
         return;
     }
-    /* QoS 1 so a transient disconnect doesn't silently drop the message. */
-    int msg_id = esp_mqtt_client_publish(mqtt_client, mqtt_topic, json, (int)len, 1, 0);
-    if (msg_id == -1) {
-        ESP_LOGW(TAG_MQTT, "publish failed (not connected?)");
-    } else {
-        ESP_LOGI(TAG_MQTT, "publish queued (msg_id=%d, %u bytes)", msg_id, (unsigned)len);
+    puback_queue = xQueueCreate(8, sizeof(int));
+    if (puback_queue == NULL ||
+        xTaskCreatePinnedToCore(publisher_task, "mqtt_pub", 4096, NULL, 2,
+                                &publisher_task_h, 0) != pdPASS) {
+        ESP_LOGE(TAG_MQTT, "publisher task start failed; pieces will only be queued");
+        publisher_task_h = NULL;
     }
 }
 
@@ -603,7 +679,11 @@ static void emit_piece(uint32_t complete_ms, bool completed)
     cJSON *doc = cJSON_CreateObject();
 
     piece_seq++;
+    char boot_id_str[11];
+    snprintf(boot_id_str, sizeof(boot_id_str), "%lu", (unsigned long)boot_id_g);
     cJSON_AddStringToObject(doc, "device_mac",            mac_str);
+    /* Raw so it is always printed as a plain integer (cJSON numbers are doubles). */
+    cJSON_AddRawToObject(doc,    "boot_id",               boot_id_str);
     cJSON_AddNumberToObject(doc, "piece_seq",             piece_seq);
     cJSON_AddNumberToObject(doc, "piece_started_at_ms",   piece_start_ms);
     cJSON_AddNumberToObject(doc, "piece_completed_at_ms", complete_ms);
@@ -668,8 +748,12 @@ static void emit_piece(uint32_t complete_ms, bool completed)
     if (json_str) {
         printf("\n=== PIECE %lu ===\n%s\n===============\n\n",
                (unsigned long)piece_seq, json_str);
-        publish_piece(json_str, strlen(json_str));
-        free(json_str);
+        /* The outbox takes ownership of json_str; the publisher task sends it (and stamps
+         * sent_at_ms) when MQTT is up. Never blocks on the network here. */
+        piece_outbox_push(json_str);
+        if (publisher_task_h) xTaskNotifyGive(publisher_task_h);
+    } else {
+        ESP_LOGE(TAG, "piece #%lu: JSON alloc failed, piece lost", (unsigned long)piece_seq);
     }
     cJSON_Delete(doc);
 
@@ -915,6 +999,10 @@ void app_main(void)
         esp_restart();
     }
 
+    /* RF is on now, so esp_random() is a true RNG. */
+    boot_id_g = esp_random();
+    ESP_LOGI(TAG, "boot_id: %lu", (unsigned long)boot_id_g);
+
 #if DEBUG_FORCE_REACTIVATION
     nvs_factory_reset_stitch_once();
 #endif
@@ -937,7 +1025,9 @@ void app_main(void)
 
     /* Activated → bring up MQTT */
     state_set_device(DEV_ST_MQTT_WAIT);
+    ESP_ERROR_CHECK(piece_outbox_init());
     mqtt_start();
+    publisher_start();
 
     /* Set up GPIO + event queue */
     event_queue = xQueueCreate(EVENT_QUEUE_LEN, sizeof(gpio_event_t));

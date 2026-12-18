@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "lcd_ui.c" "indicator.c" "nfc.c" "expander.c" "state.c" "main.c"
+    SRCS "lcd_ui.c" "indicator.c" "nfc.c" "expander.c" "state.c" "piece_outbox.c" "main.c"
     INCLUDE_DIRS "."
     REQUIRES
         # existing — network, activation, MQTT, segmentation
