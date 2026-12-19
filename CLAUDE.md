@@ -110,7 +110,8 @@ Stitch_Intelligence/
 Target: **ESP32-S3**, 16 MB flash, single-app-large partition table. Built
 with `idf.py`. `main.c` boot sequence:
 
-1. NVS + WiFi STA; block until IP.
+1. NVS + WiFi STA; block until IP (5 quick retries, then restart). After boot a lost AP is
+   retried forever: 5 quick retries, then an `esp_timer` backoff of 1 s doubling to 30 s.
 2. Load activation state from NVS (namespace `stitch_dev`).
    - Not activated → POST hardcoded 12-char SLPT + MAC to
      `/api/devices/activate`, store `mqtt_pass`, restart.

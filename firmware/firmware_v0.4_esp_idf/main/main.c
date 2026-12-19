@@ -127,7 +127,9 @@
 #error "secrets.h must define WIFI_SSID, WIFI_PASS and SLPT"
 #endif
 
-#define WIFI_MAX_RETRY  5
+#define WIFI_MAX_RETRY       5        /* quick retries; at boot, failing all of them restarts */
+#define WIFI_BACKOFF_MIN_MS  1000     /* then keep retrying forever: 1 s, 2 s, 4 s ... */
+#define WIFI_BACKOFF_MAX_MS  30000    /* ... capped at 30 s between attempts */
 
 
 /* ============================================================
@@ -173,6 +175,10 @@ static EventGroupHandle_t   mqtt_event_group;
 #define MQTT_CONNECTED_BIT  BIT0
 
 static int                       s_wifi_retry_num = 0;
+/* After the quick retries, reconnect attempts are spaced by this one-shot timer (the event
+ * handler must not block). Without it the device stayed offline after any AP outage. */
+static esp_timer_handle_t        s_wifi_retry_timer = NULL;
+static uint32_t                  s_wifi_backoff_ms  = WIFI_BACKOFF_MIN_MS;
 static esp_mqtt_client_handle_t  mqtt_client      = NULL;
 
 /* Random per boot (drawn after WiFi is up). With piece_seq it identifies a piece, so the
@@ -194,6 +200,12 @@ static int                  last_pcnt_count  = 0;
 /* ============================================================
  * 7. WiFi
  * ============================================================ */
+static void wifi_retry_timer_cb(void *arg)
+{
+    ESP_LOGI(TAG_WIFI, "reconnecting to AP...");
+    esp_wifi_connect();   /* failure comes back as another STA_DISCONNECTED event */
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -207,15 +219,26 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             s_wifi_retry_num++;
             ESP_LOGW(TAG_WIFI, "connect failed, retrying (%d/%d)", s_wifi_retry_num, WIFI_MAX_RETRY);
         } else {
+            /* Only app_main's boot wait reads this bit (it restarts the device). After boot
+             * nobody waits on it, so the backoff timer below is what brings WiFi back. */
             xEventGroupSetBits(wifi_event_group, WIFI_FAIL_BIT);
-            ESP_LOGE(TAG_WIFI, "max retries reached");
+            if (s_wifi_retry_timer && !esp_timer_is_active(s_wifi_retry_timer)) {
+                ESP_LOGW(TAG_WIFI, "AP unreachable; next attempt in %lu ms",
+                         (unsigned long)s_wifi_backoff_ms);
+                esp_timer_start_once(s_wifi_retry_timer, (uint64_t)s_wifi_backoff_ms * 1000ULL);
+                s_wifi_backoff_ms = (s_wifi_backoff_ms * 2 > WIFI_BACKOFF_MAX_MS)
+                                        ? WIFI_BACKOFF_MAX_MS : s_wifi_backoff_ms * 2;
+            }
         }
 
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *) data;
         ESP_LOGI(TAG_WIFI, "got IP: " IPSTR, IP2STR(&event->ip_info.ip));
-        s_wifi_retry_num = 0;
+        s_wifi_retry_num  = 0;
+        s_wifi_backoff_ms = WIFI_BACKOFF_MIN_MS;
+        if (s_wifi_retry_timer) esp_timer_stop(s_wifi_retry_timer);   /* not running: harmless error */
         state_set_wifi(true);
+        xEventGroupClearBits(wifi_event_group, WIFI_FAIL_BIT);
         xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
     }
 }
@@ -234,6 +257,12 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
+
+    const esp_timer_create_args_t retry_args = {
+        .callback = wifi_retry_timer_cb,
+        .name     = "wifi_retry",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&retry_args, &s_wifi_retry_timer));
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
