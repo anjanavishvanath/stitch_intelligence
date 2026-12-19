@@ -15,6 +15,7 @@
 -- objects Neon or other tools keep in the same schema.
 
 BEGIN;
+DROP TABLE IF EXISTS operator_sessions   CASCADE;
 DROP TABLE IF EXISTS pieces              CASCADE;
 DROP TABLE IF EXISTS line_stations       CASCADE;
 DROP TABLE IF EXISTS operators           CASCADE;

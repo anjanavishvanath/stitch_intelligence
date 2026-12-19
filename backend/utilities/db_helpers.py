@@ -676,6 +676,150 @@ def insert_piece(device_mac: str, p: dict) -> str:
 
 
 # ============================================================
+# Operator sessions (Phase 4.0, called by mqtt_ingestor.py)
+# Firmware publishes boot / login / logout events on stitch/device/<MAC>/sessions.
+# One operator_sessions row per login; logout (or a later login, or a reboot) closes it.
+# ============================================================
+SESSION_OK = "ok"
+SESSION_DUPLICATE = "duplicate"              # login already stored (same device, boot, seq)
+SESSION_UNKNOWN_DEVICE = "unknown_device"    # MAC has no devices row; event dropped
+SESSION_INVALID = "invalid"                  # missing/bad type, boot_id, event_seq or badge
+SESSION_NO_OPEN = "no_open_session"          # logout for a session that is already closed
+
+SESSION_EVENT_TYPES = ("boot", "login", "logout")
+LOGOUT_REASONS = ("button", "idle", "replaced")   # anything else is stored as "other"
+# Same as the firmware's OPERATOR_IDLE_LOGOUT_MS. An open session with no activity for this
+# long is treated as over at its last activity (the device died or the logout got lost).
+SESSION_IDLE_LIMIT_MIN = 30
+MAX_SESSION_DAYS = 30
+_INT4_MAX = 2**31 - 1
+
+# Last sign of life in session `s`: its newest piece from the same device and boot, or its
+# start. Uses the (device_mac, boot_id, piece_seq) unique index.
+_SESSION_LAST_ACTIVITY_SQL = """GREATEST(s.started_at, COALESCE((
+        SELECT MAX(p.received_at) FROM pieces p
+        WHERE p.device_mac = s.device_mac AND p.boot_id = s.boot_id
+          AND p.received_at >= s.started_at), s.started_at))"""
+
+# When session `s` counts as over: ended_at, or for an open session "now" while it is
+# active, and its last activity once it has been quiet longer than the idle limit (the
+# same end the firmware's idle logout would have given it).
+_SESSION_EFFECTIVE_END_SQL = f"""COALESCE(s.ended_at, CASE
+        WHEN {_SESSION_LAST_ACTIVITY_SQL} > now() - make_interval(mins => {SESSION_IDLE_LIMIT_MIN})
+        THEN now() ELSE {_SESSION_LAST_ACTIVITY_SQL} END)"""
+
+
+def _uptime_gap_ms(later, earlier):
+    """later - earlier on the firmware's uint32 uptime clock, if both valid and 0..24 h apart."""
+    a, b = _uint32_or_none(later), _uint32_or_none(earlier)
+    if a is None or b is None:
+        return None
+    gap = a - b
+    return gap if 0 <= gap <= MAX_PIECE_AGE_MS else None
+
+
+def _close_sessions_of_older_boots(conn, device_mac: str, boot_id: int) -> int:
+    """A device that rebooted logged everyone out: close its open sessions from other boots
+    at their last activity (reason 'reboot')."""
+    r = conn.execute(text(f'''
+        UPDATE operator_sessions s
+        SET ended_at = {_SESSION_LAST_ACTIVITY_SQL}, end_reason = 'reboot'
+        WHERE s.device_mac = :device_mac AND s.ended_at IS NULL AND s.boot_id <> :boot_id
+    '''), {"device_mac": device_mac, "boot_id": boot_id})
+    return r.rowcount
+
+
+def insert_session_event(device_mac: str, e: dict) -> str:
+    """Apply one session event from a device. Returns one of the SESSION_* results.
+
+    - boot:   closes the device's open sessions from earlier boots (power cut, crash).
+    - login:  closes whatever is still open on the device (reason 'replaced'), then inserts a
+              session snapshotting org, machine, line and the ACTIVE operator holding the badge
+              in the device's own org (NULL if nobody holds it yet).
+    - logout: closes the open session for that badge on this boot. For reason 'idle' the end
+              is the last activity (`last_activity_ms`), so the 30 min wait before an
+              auto-logout never counts as attended time.
+    Every event also closes sessions left open by an earlier boot.
+
+    Times are firmware uptime ms; the event time is arrival minus `sent_at_ms - event_at_ms`
+    (0..24 h, else arrival), as for pieces. Idempotent: a repeated login is a duplicate, a
+    repeated logout finds no open session.
+    """
+    etype = e.get("type")
+    boot_id = _uint32_or_none(e.get("boot_id"))
+    if etype not in SESSION_EVENT_TYPES or boot_id is None:
+        return SESSION_INVALID
+    with engine.begin() as conn:
+        # Row lock on the device serialises events per device (the ingestor is one process,
+        # but two would be safe too).
+        dev = conn.execute(text('''
+            SELECT d.org_id, d.machine_id, ls.line_id
+            FROM devices d
+            LEFT JOIN line_stations ls ON ls.machine_id = d.machine_id
+            WHERE d.device_mac = :device_mac
+            FOR UPDATE OF d
+        '''), {"device_mac": device_mac}).fetchone()
+        if dev is None:
+            return SESSION_UNKNOWN_DEVICE
+        at = conn.execute(text(
+            "SELECT now() - COALESCE(CAST(:age_ms AS BIGINT), 0) * INTERVAL '1 millisecond'"
+        ), {"age_ms": _uptime_gap_ms(e.get("sent_at_ms"), e.get("event_at_ms"))}).scalar()
+
+        _close_sessions_of_older_boots(conn, device_mac, boot_id)
+        if etype == "boot":
+            return SESSION_OK
+
+        badge = normalize_badge_uid(e.get("operator_uid"))
+        if badge is None:
+            return SESSION_INVALID
+
+        if etype == "login":
+            seq = _uint32_or_none(e.get("event_seq"))
+            if seq is None or seq > _INT4_MAX:
+                return SESSION_INVALID
+            key = {"device_mac": device_mac, "boot_id": boot_id, "seq": seq}
+            if conn.execute(text('''
+                SELECT 1 FROM operator_sessions
+                WHERE device_mac = :device_mac AND boot_id = :boot_id AND login_seq = :seq
+            '''), key).first():
+                return SESSION_DUPLICATE
+            # Badge swap whose logout never arrived: the new login ends the old session.
+            conn.execute(text('''
+                UPDATE operator_sessions
+                SET ended_at = GREATEST(started_at, :at), end_reason = 'replaced'
+                WHERE device_mac = :device_mac AND ended_at IS NULL
+            '''), {"device_mac": device_mac, "at": at})
+            conn.execute(text('''
+                INSERT INTO operator_sessions (
+                    org_id, device_mac, boot_id, login_seq, machine_id, line_id,
+                    operator_id, operator_badge_uid, started_at
+                )
+                SELECT :org_id, :device_mac, :boot_id, :seq, :machine_id, :line_id,
+                       (SELECT id FROM operators
+                        WHERE org_id = :org_id AND badge_uid = :badge AND active),
+                       :badge, :at
+            '''), {**key, "org_id": dev.org_id, "machine_id": dev.machine_id,
+                   "line_id": dev.line_id, "badge": badge, "at": at})
+            return SESSION_OK
+
+        # logout
+        reason = e.get("reason") if e.get("reason") in LOGOUT_REASONS else "other"
+        idle_ms = (_uptime_gap_ms(e.get("event_at_ms"), e.get("last_activity_ms"))
+                   if reason == "idle" else None)
+        r = conn.execute(text('''
+            UPDATE operator_sessions
+            SET ended_at = GREATEST(started_at,
+                                    CAST(:at AS TIMESTAMPTZ)
+                                    - COALESCE(CAST(:idle_ms AS BIGINT), 0) * INTERVAL '1 millisecond'),
+                end_reason = :reason
+            WHERE device_mac = :device_mac AND boot_id = :boot_id
+              AND operator_badge_uid = :badge AND ended_at IS NULL
+        '''), {"device_mac": device_mac, "boot_id": boot_id, "badge": badge,
+               "at": at, "idle_ms": idle_ms, "reason": reason})
+        return SESSION_OK if r.rowcount > 0 else SESSION_NO_OPEN
+
+
+# ============================================================
 # Machines
 # ============================================================
 def create_machine(org_id: int, user_id: int, name: str, model: str | None = None,
@@ -732,9 +876,25 @@ def get_machines_for_org(org_id: int) -> list:
                 lp.operator_id           AS latest_operator_id,
                 lpo.name                 AS latest_operator_name,
                 (lp.received_at > now() - make_interval(mins => :current_operator_mins))
-                                         AS latest_is_recent
+                                         AS latest_is_recent,
+                os.operator_id           AS session_operator_id,
+                oso.name                 AS session_operator_name,
+                os.operator_badge_uid    AS session_badge_uid,
+                os.started_at            AS session_started_at,
+                (os.last_activity_at > now() - make_interval(mins => :current_operator_mins))
+                                         AS session_is_live,
+                EXISTS (SELECT 1 FROM operator_sessions s2
+                        WHERE s2.device_mac = d.device_mac AND s2.org_id = :org_id)
+                                         AS device_sends_sessions
             FROM machines m
             LEFT JOIN devices d ON d.machine_id = m.id
+            LEFT JOIN LATERAL (
+                SELECT s.operator_id, s.operator_badge_uid, s.started_at,
+                       {_SESSION_LAST_ACTIVITY_SQL} AS last_activity_at
+                FROM operator_sessions s
+                WHERE s.device_mac = d.device_mac AND s.org_id = :org_id AND s.ended_at IS NULL
+            ) os ON TRUE
+            LEFT JOIN operators oso ON oso.id = os.operator_id AND oso.org_id = :org_id
             LEFT JOIN piece_rollup pr ON pr.machine_id = m.id
             LEFT JOIN LATERAL (
                 SELECT piece_seq, total_cycle_time_ms, total_stitching_ms,
@@ -784,13 +944,29 @@ def get_machines_for_org(org_id: int) -> list:
                 "operator_id":         r.latest_operator_id,
                 "operator_name":       r.latest_operator_name,
             } if r.latest_received_at else None,
-            # Operator of the latest piece, if it arrived recently enough to mean "at the machine now".
-            "current_operator": {
-                "id":   r.latest_operator_id,
-                "name": r.latest_operator_name,
-            } if (r.latest_operator_id and r.latest_is_recent) else None,
+            "current_operator": _current_operator(r),
         })
     return out
+
+
+def _current_operator(r) -> dict | None:
+    """Who is at the machine now.
+
+    Devices that send session events (Phase 4.0 firmware): the open session, while it shows
+    activity within the idle limit (otherwise the device died without a logout). The badge
+    may not be registered yet (id/name None). Older firmware: the operator of the latest
+    piece if it arrived within CURRENT_OPERATOR_WINDOW_MIN.
+    """
+    if r.device_sends_sessions:
+        if r.session_started_at is None or not r.session_is_live:
+            return None
+        return {"id": r.session_operator_id, "name": r.session_operator_name,
+                "badge_uid": r.session_badge_uid, "since": _iso(r.session_started_at),
+                "source": "session"}
+    if r.latest_operator_id and r.latest_is_recent:
+        return {"id": r.latest_operator_id, "name": r.latest_operator_name,
+                "badge_uid": None, "since": None, "source": "piece"}
+    return None
 
 
 def get_machine_for_org(machine_id: int, org_id: int) -> dict | None:
@@ -1148,6 +1324,21 @@ def _backfill_badge_pieces(conn, org_id: int, operator_id: int, badge_uid: str, 
     return r.rowcount
 
 
+def _backfill_badge_sessions(conn, org_id: int, operator_id: int, badge_uid: str, days: int) -> int:
+    """Same rule as _backfill_badge_pieces, for operator sessions: only NULL operator_id."""
+    days = max(0, min(int(days), MAX_BACKFILL_DAYS))
+    if days == 0:
+        return 0
+    r = conn.execute(text('''
+        UPDATE operator_sessions SET operator_id = :operator_id
+        WHERE org_id = :org_id
+          AND operator_id IS NULL
+          AND operator_badge_uid = :badge_uid
+          AND started_at >= now() - make_interval(days => :days)
+    '''), {"operator_id": operator_id, "org_id": org_id, "badge_uid": badge_uid, "days": days})
+    return r.rowcount
+
+
 def create_operator(org_id: int, user_id: int, name: str, employee_code: str | None,
                     badge_uid: str | None, backfill_days: int = 0) -> tuple[str, dict]:
     """Create an operator. Returns ("ok", operator) or ("badge_taken", {"holder": name})."""
@@ -1166,6 +1357,9 @@ def create_operator(org_id: int, user_id: int, name: str, employee_code: str | N
             op = _operator_row(row)
             op["backfilled_pieces"] = (
                 _backfill_badge_pieces(conn, org_id, row.id, badge_uid, backfill_days) if badge_uid else 0
+            )
+            op["backfilled_sessions"] = (
+                _backfill_badge_sessions(conn, org_id, row.id, badge_uid, backfill_days) if badge_uid else 0
             )
             return "ok", op
     except IntegrityError:
@@ -1203,6 +1397,10 @@ def update_operator(org_id: int, operator_id: int, fields: dict,
             op = _operator_row(row)
             op["backfilled_pieces"] = (
                 _backfill_badge_pieces(conn, org_id, row.id, row.badge_uid, backfill_days)
+                if (row.badge_uid and row.active) else 0
+            )
+            op["backfilled_sessions"] = (
+                _backfill_badge_sessions(conn, org_id, row.id, row.badge_uid, backfill_days)
                 if (row.badge_uid and row.active) else 0
             )
             return "ok", op
@@ -1294,6 +1492,29 @@ def get_operator_today(operator_id: int, org_id: int) -> dict:
               AND received_at >= {DAY_START_SQL}
             GROUP BY hour ORDER BY hour
         '''), params).fetchall()
+        # Attended time today (Phase 4.0): this operator's sessions clipped to the org day.
+        # range_agg merges overlapping sessions (same badge on two machines) so time is
+        # never counted twice. started_at bound keeps the operator index usable.
+        att = conn.execute(text(f'''
+            WITH day AS (SELECT {DAY_START_SQL} AS start),
+            clipped AS (
+                SELECT GREATEST(s.started_at, day.start)           AS lo,
+                       LEAST({_SESSION_EFFECTIVE_END_SQL}, now())  AS hi
+                FROM operator_sessions s, day
+                WHERE s.org_id = :org_id AND s.operator_id = :operator_id
+                  AND s.started_at >= day.start - INTERVAL '1 day'
+                  AND (s.ended_at IS NULL OR s.ended_at > day.start)
+            ),
+            agg AS (
+                SELECT COUNT(*) AS sessions,
+                       range_agg(tstzrange(lo, hi)) FILTER (WHERE hi > lo) AS spans
+                FROM clipped
+            )
+            SELECT sessions,
+                   COALESCE((SELECT SUM(EXTRACT(EPOCH FROM upper(x) - lower(x)))
+                             FROM unnest(spans) x), 0) AS attended_sec
+            FROM agg
+        '''), params).fetchone()
         machines = conn.execute(text(f'''
             WITH today AS (
                 SELECT machine_id, operator_id, total_cycle_time_ms
@@ -1317,6 +1538,9 @@ def get_operator_today(operator_id: int, org_id: int) -> dict:
     cycle = int(k.sum_cycle_ms or 0)
     span_h = ((k.last_piece_at - k.first_piece_at).total_seconds() / 3600.0
               if pieces > 1 else None)
+    sessions_today = int(att.sessions or 0)
+    attended_ms = int(float(att.attended_sec) * 1000) if sessions_today else None
+    attended_h = attended_ms / 3_600_000 if attended_ms else None
     return {
         "pieces_today":        pieces,
         "avg_cycle_time_ms":   _f(k.avg_cycle_time_ms),
@@ -1326,6 +1550,11 @@ def get_operator_today(operator_id: int, org_id: int) -> dict:
         "last_piece_at":       _iso(k.last_piece_at),
         # Between first and last piece today; None until there are 2 pieces or a few minutes of work.
         "pieces_per_hour":     (pieces / span_h) if span_h and span_h >= 0.1 else None,
+        # Phase 4.0: logged-in time from operator sessions. None when the operator has no
+        # session today (e.g. only machines on firmware without session events).
+        "sessions_today":      sessions_today,
+        "attended_ms":         attended_ms,
+        "pieces_per_attended_hour": (pieces / attended_h) if attended_h and attended_h >= 0.1 else None,
         "hourly":   [{"hour": int(r.hour), "piece_count": int(r.piece_count)} for r in hourly],
         "machines": [{
             "machine_id":               r.machine_id,
@@ -1335,6 +1564,48 @@ def get_operator_today(operator_id: int, org_id: int) -> dict:
             "others_avg_cycle_time_ms": _f(r.others_avg_cycle_time_ms),
         } for r in machines],
     }
+
+
+def get_operator_sessions(operator_id: int, org_id: int, days: int = 7) -> list:
+    """This operator's sessions started in the last `days` (newest first, max 200).
+
+    `effective_end` is when the session counts as over (see _SESSION_EFFECTIVE_END_SQL);
+    `pieces` counts the pieces this badge sewed on that device during the session.
+    """
+    days = max(1, min(int(days), MAX_SESSION_DAYS))
+    with engine.connect() as conn:
+        rows = conn.execute(text(f'''
+            WITH sess AS (
+                SELECT s.id, s.device_mac, s.boot_id, s.operator_badge_uid, s.machine_id,
+                       s.started_at, s.ended_at, s.end_reason,
+                       {_SESSION_EFFECTIVE_END_SQL} AS effective_end
+                FROM operator_sessions s
+                WHERE s.org_id = :org_id AND s.operator_id = :operator_id
+                  AND s.started_at >= now() - make_interval(days => :days)
+                ORDER BY s.started_at DESC
+                LIMIT 200
+            )
+            SELECT sess.*, m.name AS machine_name,
+                   (SELECT COUNT(*) FROM pieces p
+                    WHERE p.device_mac = sess.device_mac AND p.boot_id = sess.boot_id
+                      AND p.operator_badge_uid = sess.operator_badge_uid
+                      AND p.received_at >= sess.started_at
+                      AND p.received_at <= sess.effective_end) AS pieces
+            FROM sess
+            LEFT JOIN machines m ON m.id = sess.machine_id AND m.org_id = :org_id
+            ORDER BY sess.started_at DESC
+        '''), {"operator_id": operator_id, "org_id": org_id, "days": days}).fetchall()
+    return [{
+        "id":            r.id,
+        "machine":       {"id": r.machine_id, "name": r.machine_name} if r.machine_id else None,
+        "started_at":    _iso(r.started_at),
+        "ended_at":      _iso(r.ended_at),
+        "end_reason":    r.end_reason,
+        "open":          r.ended_at is None,
+        "effective_end": _iso(r.effective_end),
+        "duration_ms":   int((r.effective_end - r.started_at).total_seconds() * 1000),
+        "pieces":        int(r.pieces or 0),
+    } for r in rows]
 
 
 def get_unknown_badges(org_id: int, days: int = 7) -> list:

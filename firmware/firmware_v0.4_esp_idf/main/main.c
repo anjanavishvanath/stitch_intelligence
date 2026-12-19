@@ -12,6 +12,10 @@
  *      queue each completed piece; a publisher task sends it as JSON on
  *      `stitch/device/<MAC>/pieces` (QoS 1) and keeps it until the broker acks it.
  *
+ * Operator sessions (Phase 4.0): every badge login/logout (and one "boot" event per boot)
+ * is queued in the same outbox and published on `stitch/device/<MAC>/sessions`, so the
+ * backend knows logged-in time, not only who sewed each piece.
+ *
  * Data integrity: every piece carries `boot_id` (random per boot) + `piece_seq`, so the
  * ingestor can ignore repeats, and `sent_at_ms` (uptime at the moment of sending), so a
  * piece held back during an outage is still placed at the time it was sewn. Pieces wait
@@ -161,6 +165,7 @@ static const char *TAG_MQTT = "MQTT";
 /* Device identity (formatted once in app_main) */
 static char mac_str[18];         /* "AA:BB:CC:DD:EE:FF" */
 static char mqtt_topic[64];      /* "stitch/device/<MAC>/pieces" */
+static char mqtt_sessions_topic[64];  /* "stitch/device/<MAC>/sessions" (Phase 4.0) */
 static char mqtt_client_id[32];  /* "stitch-<MAC>" */
 
 /* Activation credentials (loaded from NVS or set by try_activate) */
@@ -530,9 +535,10 @@ static void mqtt_start(void)
 
 static inline uint32_t millis(void);
 
-/* Sends queued pieces one at a time, oldest first, and removes each only after the
- * broker's PUBACK. On a timeout or disconnect the same piece is sent again later; the
- * ingestor ignores the repeat (same boot_id + piece_seq). Runs on core 0; LVGL is on core 1. */
+/* Sends queued pieces and session events one at a time, oldest first, and removes each
+ * only after the broker's PUBACK. On a timeout or disconnect the same entry is sent again
+ * later; the ingestor ignores the repeat (same boot_id + piece_seq / event_seq).
+ * Runs on core 0; LVGL is on core 1. */
 static void publisher_task(void *arg)
 {
     static char buf[PIECE_OUTBOX_MAX_PIECE + 40];   /* piece + ,"sent_at_ms":4294967295} */
@@ -540,9 +546,10 @@ static void publisher_task(void *arg)
     for (;;) {
         xEventGroupWaitBits(mqtt_event_group, MQTT_CONNECTED_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
 
-        size_t   len = 0;
-        uint32_t id  = 0;
-        if (!piece_outbox_peek_copy(buf, PIECE_OUTBOX_MAX_PIECE + 1, &len, &id)) {
+        size_t        len  = 0;
+        uint32_t      id   = 0;
+        outbox_kind_t kind = OUTBOX_KIND_PIECE;
+        if (!piece_outbox_peek_copy(buf, PIECE_OUTBOX_MAX_PIECE + 1, &len, &id, &kind)) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));   /* woken by emit_piece */
             continue;
         }
@@ -553,7 +560,8 @@ static void publisher_task(void *arg)
                         (unsigned long)millis());
 
         xQueueReset(puback_queue);   /* forget acks/aborts from earlier attempts */
-        int msg_id = esp_mqtt_client_publish(mqtt_client, mqtt_topic, buf, (int)len, 1, 0);
+        const char *topic = (kind == OUTBOX_KIND_SESSION) ? mqtt_sessions_topic : mqtt_topic;
+        int msg_id = esp_mqtt_client_publish(mqtt_client, topic, buf, (int)len, 1, 0);
         if (msg_id < 0) {
             ESP_LOGW(TAG_MQTT, "publish failed; retrying in 1 s");
             vTaskDelay(pdMS_TO_TICKS(1000));
@@ -573,7 +581,8 @@ static void publisher_task(void *arg)
 
         if (acked) {
             piece_outbox_pop(id);
-            ESP_LOGI(TAG_MQTT, "piece acked (msg_id=%d, %u bytes, %u still queued)",
+            ESP_LOGI(TAG_MQTT, "%s acked (msg_id=%d, %u bytes, %u still queued)",
+                     kind == OUTBOX_KIND_SESSION ? "session event" : "piece",
                      msg_id, (unsigned)len, (unsigned)piece_outbox_count());
         } else {
             ESP_LOGW(TAG_MQTT, "no PUBACK for msg_id=%d; will resend", msg_id);
@@ -791,6 +800,73 @@ static void emit_piece(uint32_t complete_ms, bool completed)
     seg_count                  = 0;
     total_stitch_count         = 0;
     piece_operator[0]          = '\0';
+}
+
+
+/* ============================================================
+ * 15b. Operator session events (Phase 4.0) - stitch/device/<MAC>/sessions
+ * ============================================================
+ * {"device_mac","boot_id","event_seq","type":"boot"|"login"|"logout",
+ *  "operator_uid","reason","event_at_ms","last_activity_ms"} + "sent_at_ms" stamped by the
+ * publisher task. event_seq restarts at 1 every boot (own counter, not piece_seq), so
+ * (device_mac, boot_id, event_seq) identifies an event. Queued in the same outbox as pieces,
+ * so the order on the wire is the order things happened. The ingestor turns logins and
+ * logouts into operator_sessions rows; "boot" tells it every older session on this device
+ * is over (a reboot logs everyone out). */
+static uint32_t event_seq_g = 0;
+
+static void publish_session_json(cJSON *doc)
+{
+    char *json_str = cJSON_PrintUnformatted(doc);
+    if (json_str) {
+        ESP_LOGI(TAG, "session event: %s", json_str);
+        piece_outbox_push_kind(OUTBOX_KIND_SESSION, json_str);   /* outbox owns json_str */
+        if (publisher_task_h) xTaskNotifyGive(publisher_task_h);
+    } else {
+        ESP_LOGE(TAG, "session event: JSON alloc failed, event lost");
+    }
+    cJSON_Delete(doc);
+}
+
+static cJSON *session_doc(const char *type, uint32_t t_ms)
+{
+    cJSON *doc = cJSON_CreateObject();
+    if (!doc) return NULL;
+    char boot_id_str[11];
+    snprintf(boot_id_str, sizeof(boot_id_str), "%lu", (unsigned long)boot_id_g);
+    cJSON_AddStringToObject(doc, "device_mac",  mac_str);
+    cJSON_AddRawToObject(doc,    "boot_id",     boot_id_str);
+    cJSON_AddNumberToObject(doc, "event_seq",   ++event_seq_g);
+    cJSON_AddStringToObject(doc, "type",        type);
+    cJSON_AddNumberToObject(doc, "event_at_ms", t_ms);
+    return doc;
+}
+
+static void emit_boot_event(void)
+{
+    cJSON *doc = session_doc("boot", millis());
+    if (doc) publish_session_json(doc);
+}
+
+static void emit_session_event(const session_event_t *e)
+{
+    bool   login = (e->type == SESSION_EV_LOGIN);
+    cJSON *doc   = session_doc(login ? "login" : "logout", e->t_ms);
+    if (!doc) {
+        ESP_LOGE(TAG, "session event: JSON alloc failed, event lost");
+        return;
+    }
+    cJSON_AddStringToObject(doc, "operator_uid", e->uid);
+    cJSON_AddStringToObject(doc, "reason", login ? "badge" : session_end_reason_name(e->reason));
+    if (!login) cJSON_AddNumberToObject(doc, "last_activity_ms", e->last_activity_ms);
+    publish_session_json(doc);
+}
+
+/* Called from the segmentation loop: publish every login/logout state.c has queued. */
+static void drain_session_events(void)
+{
+    session_event_t e;
+    while (state_session_event_receive(&e)) emit_session_event(&e);
 }
 
 
@@ -1014,6 +1090,7 @@ void app_main(void)
     snprintf(mac_str,        sizeof(mac_str),        "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     snprintf(mqtt_topic,     sizeof(mqtt_topic),     "stitch/device/%s/pieces",     mac_str);
+    snprintf(mqtt_sessions_topic, sizeof(mqtt_sessions_topic), "stitch/device/%s/sessions", mac_str);
     snprintf(mqtt_client_id, sizeof(mqtt_client_id), "stitch-%s",                   mac_str);
     ESP_LOGI(TAG, "MAC:   %s", mac_str);
     ESP_LOGI(TAG, "topic: %s", mqtt_topic);
@@ -1057,6 +1134,9 @@ void app_main(void)
     ESP_ERROR_CHECK(piece_outbox_init());
     mqtt_start();
     publisher_start();
+    /* First entry of this boot's session stream, ahead of any login queued while WiFi or
+     * MQTT came up: tells the ingestor every older session on this device is over. */
+    emit_boot_event();
 
     /* Set up GPIO + event queue */
     event_queue = xQueueCreate(EVENT_QUEUE_LEN, sizeof(gpio_event_t));
@@ -1075,7 +1155,8 @@ void app_main(void)
      *   1. Drain any button events (foot/trim/wiper) from the ISR queue.
      *   2. Read the PCNT counter and hand any delta to the segmentation
      *      state machine as a stitch batch.
-     *   3. Check idle-adjust / abandon timeouts.
+     *   3. Check idle-adjust / abandon timeouts (and the operator idle logout).
+     *   4. Publish operator login/logout events queued by state.c.
      *
      * xQueueReceive with timeout_period gives us ≤50 ms latency between
      * a real stitch arriving in the PCNT register and it being counted
@@ -1111,5 +1192,7 @@ void app_main(void)
             check_timeouts(now_ms);
             last_timeout_check = now_ticks;
         }
+
+        drain_session_events();
     }
 }

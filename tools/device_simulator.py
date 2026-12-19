@@ -20,6 +20,16 @@ Data-integrity options (migration 003):
     --age-sec N        pretend each piece was buffered N s before sending; received_at is
                        backdated by N s (ingested_at stays the arrival time)
 
+Operator session options (Phase 4.0, topic stitch/device/<MAC>/sessions):
+    (default)          like Phase 4.0 firmware: a `boot` event at start, `login` before the
+                       first piece of each badge, `logout` reason "replaced" on a badge swap
+                       and reason "button" when the run ends (--count reached or Ctrl+C)
+    --no-sessions      send no session events (firmware before 4.0); also implied by --legacy
+    --event TYPE       send ONE event (boot | login | logout) and exit, no pieces. Use with
+                       --operator-uid, --boot-id, --event-seq, --reason (button | idle |
+                       replaced), --idle-sec (idle logout: last activity N s before the
+                       event), --age-sec and --duplicate
+
 Usage:
     pip install paho-mqtt
     python tools/device_simulator.py --mac AA:BB:CC:DD:EE:03 --password <mqtt_pass> \\
@@ -57,6 +67,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--duplicate", action="store_true", help="Publish every piece twice.")
     p.add_argument("--age-sec", type=float, default=0.0,
                    help="Send each piece as if it waited this long in the device's outbox.")
+    p.add_argument("--no-sessions", action="store_true",
+                   help="Send no operator session events (firmware before Phase 4.0).")
+    p.add_argument("--event", choices=("boot", "login", "logout"), default=None,
+                   help="Publish one session event and exit (no pieces).")
+    p.add_argument("--event-seq", type=int, default=1, help="event_seq for --event.")
+    p.add_argument("--reason", default="button", help="Logout reason for --event logout.")
+    p.add_argument("--idle-sec", type=float, default=0.0,
+                   help="--event logout: last activity this many seconds before the event.")
     return p.parse_args()
 
 
@@ -98,6 +116,36 @@ def make_piece(seq: int, now_ms: int, cycle_s: float, idle_before_ms: int, aband
     }
 
 
+class SessionEvents:
+    """Builds and publishes session events like the Phase 4.0 firmware."""
+
+    def __init__(self, client, args, boot_id: int):
+        self.client, self.args, self.boot_id = client, args, boot_id
+        self.topic = f"stitch/device/{args.mac}/sessions"
+        self.seq = 0
+
+    def send(self, etype: str, now_ms: int, badge: str | None = None, reason: str | None = None,
+             last_activity_ms: int | None = None, seq: int | None = None) -> None:
+        if seq is None:
+            self.seq += 1
+            seq = self.seq
+        ev = {"device_mac": self.args.mac, "boot_id": self.boot_id, "event_seq": seq,
+              "type": etype, "event_at_ms": now_ms}
+        if badge:
+            ev["operator_uid"] = badge
+        if etype == "login":
+            ev["reason"] = "badge"
+        if etype == "logout":
+            ev["reason"] = reason or "button"
+            ev["last_activity_ms"] = now_ms if last_activity_ms is None else last_activity_ms
+        ev["sent_at_ms"] = now_ms + int(self.args.age_sec * 1000)
+        for _ in range(2 if self.args.duplicate else 1):
+            self.client.publish(self.topic, json.dumps(ev), qos=1).wait_for_publish(timeout=5)
+        print(f"[sim] session {etype:<6} seq={seq} operator_uid={badge or '-'}"
+              f"{' reason=' + ev['reason'] if 'reason' in ev else ''}"
+              f"{'  x2' if self.args.duplicate else ''}", flush=True)
+
+
 def main() -> None:
     args = parse_args()
     topic = f"stitch/device/{args.mac}/pieces"
@@ -137,6 +185,40 @@ def main() -> None:
         sys.exit(2)
 
     boot = time.monotonic()
+    sessions = None if (args.legacy or args.no_sessions) else SessionEvents(client, args, boot_id)
+
+    if args.event:
+        # One-shot: a single session event, sent as if uptime were 10 min.
+        if sessions is None:
+            sessions = SessionEvents(client, args, boot_id)
+        now_ms = 600_000
+        badge = badges[0] if badges else None
+        sessions.send(args.event, now_ms, badge=badge, reason=args.reason,
+                      last_activity_ms=now_ms - int(args.idle_sec * 1000), seq=args.event_seq)
+        client.loop_stop()
+        client.disconnect()
+        return
+
+    def uptime_ms() -> int:
+        return int((time.monotonic() - boot) * 1000) + int(args.cycle_sec * 1000)
+
+    logged_in = {"badge": None}
+
+    def finish() -> None:
+        if sessions and logged_in["badge"]:
+            sessions.send("logout", uptime_ms(), badge=logged_in["badge"], reason="button")
+
+    def handle_sigint_sessions(_signum, _frame):
+        print("\n[sim] stopping", flush=True)
+        finish()
+        client.loop_stop()
+        client.disconnect()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_sigint_sessions)
+    if sessions:
+        sessions.send("boot", uptime_ms())
+
     seq, last_done_ms = 0, 0
     while args.count == 0 or seq < args.count:
         idle_s = random.uniform(1.0, 4.0)
@@ -147,7 +229,15 @@ def main() -> None:
                            random.random() < args.abandon_rate)
         payload = {"device_mac": args.mac, **piece}
         if badges:
-            payload["operator_uid"] = badges[((seq - 1) // max(1, args.swap_every)) % len(badges)]
+            badge = badges[((seq - 1) // max(1, args.swap_every)) % len(badges)]
+            if sessions and badge != logged_in["badge"]:
+                # Firmware order: logout(replaced) for the old badge, then login, then the piece.
+                login_ms = piece["piece_started_at_ms"] - 1
+                if logged_in["badge"]:
+                    sessions.send("logout", login_ms, badge=logged_in["badge"], reason="replaced")
+                sessions.send("login", login_ms, badge=badge)
+                logged_in["badge"] = badge
+            payload["operator_uid"] = badge
         if not args.legacy:
             # Firmware order: boot_id is part of the piece, sent_at_ms is stamped at send time.
             payload["boot_id"] = boot_id
@@ -159,6 +249,7 @@ def main() -> None:
               f"  operator_uid={payload.get('operator_uid', '-')}"
               f"{'  x2' if args.duplicate else ''}", flush=True)
         last_done_ms = now_ms
+    finish()
     client.loop_stop()
     client.disconnect()
 

@@ -23,7 +23,7 @@ from utilities.device_helpers import (
 )
 from utilities.operator_helpers import (
     list_operators_route, create_operator_route, get_operator_route,
-    update_operator_route, unknown_badges_route,
+    update_operator_route, unknown_badges_route, operator_sessions_route,
 )
 
 load_dotenv()
@@ -247,6 +247,12 @@ def get_operator_endpoint(operator_id):
 @org_required(EDITORS)
 def update_operator_endpoint(operator_id):
     return update_operator_route(operator_id)
+
+# Phase 4.0: login/logout history (?days=7, max 30).
+@app.route('/api/operators/<int:operator_id>/sessions', methods=['GET'])
+@org_required(ANY_ROLE)
+def operator_sessions_endpoint(operator_id):
+    return operator_sessions_route(operator_id)
 
 if __name__ == '__main__':
     app.run(host="0.0.0.0", port=5000)

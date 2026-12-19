@@ -3,12 +3,15 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "OPERATOR";
 
 static device_snapshot_t g;
 static SemaphoreHandle_t g_mtx = NULL;
+static QueueHandle_t     g_session_q = NULL;   /* session_event_t, drained by the main loop */
 
 #define LOCK()   xSemaphoreTake(g_mtx, portMAX_DELAY)
 #define UNLOCK() xSemaphoreGive(g_mtx)
@@ -16,6 +19,8 @@ static SemaphoreHandle_t g_mtx = NULL;
 void state_init(void)
 {
     g_mtx = xSemaphoreCreateMutex();
+    g_session_q = xQueueCreate(SESSION_EVENT_QUEUE_LEN, sizeof(session_event_t));
+    if (g_session_q == NULL) ESP_LOGE(TAG, "session event queue alloc failed; no session events");
     memset(&g, 0, sizeof(g));
     g.state = DEV_ST_BOOT;
     /* nfc_uid and operator_uid start empty: nobody is logged in after a boot. */
@@ -59,6 +64,38 @@ void state_set_nfc(const char *uid)
     UNLOCK();
 }
 
+/* Caller holds the lock (keeps queue order == state order). Never blocks. */
+static void queue_session_event_locked(session_event_type_t type, session_end_reason_t reason,
+                                       const char *uid, uint32_t t_ms, uint32_t last_activity_ms)
+{
+    if (g_session_q == NULL) return;
+    session_event_t ev = {
+        .type = type, .reason = reason, .t_ms = t_ms, .last_activity_ms = last_activity_ms,
+    };
+    strncpy(ev.uid, uid, sizeof(ev.uid) - 1);
+    ev.uid[sizeof(ev.uid) - 1] = '\0';
+    if (xQueueSend(g_session_q, &ev, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "session event queue full: %s %s dropped",
+                 type == SESSION_EV_LOGIN ? "login" : "logout", uid);
+    }
+}
+
+bool state_session_event_receive(session_event_t *out)
+{
+    if (g_session_q == NULL || out == NULL) return false;
+    return xQueueReceive(g_session_q, out, 0) == pdTRUE;
+}
+
+const char *session_end_reason_name(session_end_reason_t r)
+{
+    switch (r) {
+    case SESSION_END_BUTTON:   return "button";
+    case SESSION_END_IDLE:     return "idle";
+    case SESSION_END_REPLACED: return "replaced";
+    default:                   return "";
+    }
+}
+
 void state_badge_tap(const char *uid, uint32_t now_ms)
 {
     if (uid == NULL || uid[0] == '\0') return;
@@ -66,9 +103,14 @@ void state_badge_tap(const char *uid, uint32_t now_ms)
     LOCK();
     g.badge_tap_seq++;
     if (strncmp(g.operator_uid, uid, sizeof(g.operator_uid)) != 0) {
+        if (g.operator_uid[0] != '\0') {
+            queue_session_event_locked(SESSION_EV_LOGOUT, SESSION_END_REPLACED,
+                                       g.operator_uid, now_ms, now_ms);
+        }
         strncpy(g.operator_uid, uid, sizeof(g.operator_uid) - 1);
         g.operator_uid[sizeof(g.operator_uid) - 1] = '\0';
         g.operator_since_ms = now_ms;
+        queue_session_event_locked(SESSION_EV_LOGIN, SESSION_END_NONE, g.operator_uid, now_ms, now_ms);
         changed = true;
     }
     UNLOCK();
@@ -77,8 +119,12 @@ void state_badge_tap(const char *uid, uint32_t now_ms)
 
 void state_operator_logout(void)
 {
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     LOCK();
     bool had = g.operator_uid[0] != '\0';
+    if (had) {
+        queue_session_event_locked(SESSION_EV_LOGOUT, SESSION_END_BUTTON, g.operator_uid, now_ms, now_ms);
+    }
     g.operator_uid[0]   = '\0';
     g.operator_since_ms = 0;
     UNLOCK();
@@ -102,6 +148,9 @@ bool state_operator_idle_logout(uint32_t last_stitch_ms, uint32_t now_ms, uint32
     if (g.operator_uid[0] != '\0') {
         uint32_t since = (last_stitch_ms > g.operator_since_ms) ? last_stitch_ms : g.operator_since_ms;
         if ((now_ms - since) > idle_limit_ms) {
+            /* The session ends at `since` (last stitch or login), not now: the idle wait
+             * isn't attended time. */
+            queue_session_event_locked(SESSION_EV_LOGOUT, SESSION_END_IDLE, g.operator_uid, now_ms, since);
             g.operator_uid[0]   = '\0';
             g.operator_since_ms = 0;
             logged_out = true;

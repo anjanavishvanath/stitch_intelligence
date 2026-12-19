@@ -133,7 +133,7 @@ def _check_responses(responses: list, ignore_errors: dict | None = None) -> None
 
 # Mosquitto 2.0 dynsec does NOT expand %u / %c in ACL topics (only the acl_file plugin
 # does), so a shared role cannot say "your own topic". Each device gets its own role whose
-# single ACL is its own pieces topic. The legacy shared role is removed from the client.
+# ACLs are its own pieces and sessions topics. The legacy shared role is removed from the client.
 DEVICE_ROLE_PREFIX = "device-"
 _MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
 
@@ -144,6 +144,21 @@ def device_role_name(mac: str) -> str:
 
 def device_topic(mac: str) -> str:
     return f"stitch/device/{mac}/pieces"
+
+
+def device_sessions_topic(mac: str) -> str:
+    """Operator login/logout events (Phase 4.0)."""
+    return f"stitch/device/{mac}/sessions"
+
+
+def device_topics(mac: str) -> list[str]:
+    """Every topic a device may publish to: its own pieces and sessions topics."""
+    return [device_topic(mac), device_sessions_topic(mac)]
+
+
+def _device_acls(mac: str) -> list[dict]:
+    return [{"acltype": "publishClientSend", "topic": t, "allow": True, "priority": 0}
+            for t in device_topics(mac)]
 
 
 def _check_mac(mac: str) -> None:
@@ -163,19 +178,34 @@ def _client_roles(mac: str) -> list[str] | None:
     return [x.get("rolename") for x in r.get("data", {}).get("client", {}).get("roles", [])]
 
 
+def role_publish_topics(role: str) -> list[str] | None:
+    """publishClientSend topics a role allows, or None if the role doesn't exist."""
+    resp = _send_control([{"command": "getRole", "rolename": role}])
+    r = next((x for x in resp.get("responses", []) if x.get("command") == "getRole"), {})
+    if r.get("error"):
+        if "not found" in r["error"].lower():
+            return None
+        raise BrokerAdminError(f"dynsec getRole failed: {r['error']}")
+    return [a.get("topic") for a in r.get("data", {}).get("role", {}).get("acls", [])
+            if a.get("acltype") == "publishClientSend" and a.get("allow")]
+
+
 def ensure_device_role(mac: str) -> str:
-    """Create (or reset) the per-device role allowing publish to its own pieces topic only."""
+    """Create (or complete) the per-device role: publish to its own pieces + sessions topics only.
+
+    Idempotent. On an existing role (e.g. created before Phase 4.0 with only the pieces ACL)
+    every ACL is (re-)added; "already exists" answers are fine.
+    """
     _check_mac(mac)
     role = device_role_name(mac)
-    acl = {"acltype": "publishClientSend", "topic": device_topic(mac), "allow": True, "priority": 0}
+    acls = _device_acls(mac)
     resp = _send_control([{"command": "createRole", "rolename": role,
-                           "textname": f"Publish own pieces only ({mac})", "acls": [acl]}])
+                           "textname": f"Publish own topics only ({mac})", "acls": acls}])
     r = next((x for x in resp.get("responses", []) if x.get("command") == "createRole"), {})
     if r.get("error"):
         if "exist" not in r["error"].lower():
             raise BrokerAdminError(f"dynsec createRole failed: {r['error']}")
-        # Role exists: make sure its ACL is there (idempotent; "already exists" is fine).
-        resp = _send_control([{"command": "addRoleACL", "rolename": role, **acl}])
+        resp = _send_control([{"command": "addRoleACL", "rolename": role, **acl} for acl in acls])
         _check_responses(resp.get("responses", []), ignore_errors={"addRoleACL": ["exist"]})
     return role
 
@@ -202,8 +232,8 @@ def register_device_client(mac: str, password: str) -> None:
     """Idempotently register a device with the broker (called at activation).
 
     MQTT username = MAC (what activate_device returns to the device). The client gets only
-    its own role `device-<MAC>`, which may publish to stitch/device/<MAC>/pieces and nothing
-    else, so one leaked device password can't publish as another device. Re-activating an
+    its own role `device-<MAC>`, which may publish to stitch/device/<MAC>/pieces and
+    stitch/device/<MAC>/sessions and nothing else, so one leaked device password can't publish as another device. Re-activating an
     existing client rotates its password and re-asserts the role.
     """
     role = ensure_device_role(mac)

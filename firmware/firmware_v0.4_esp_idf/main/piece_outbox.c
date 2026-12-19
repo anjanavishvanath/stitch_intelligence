@@ -17,9 +17,10 @@
 static const char *TAG = "OUTBOX";
 
 typedef struct {
-    char    *json;
-    size_t   len;
-    uint32_t id;
+    char         *json;
+    size_t        len;
+    uint32_t      id;
+    outbox_kind_t kind;
 } slot_t;
 
 static slot_t            ring[PIECE_OUTBOX_MAX_PIECES];
@@ -49,12 +50,13 @@ static void drop_head_locked(void)
     count--;
 }
 
-void piece_outbox_push(char *json)
+void piece_outbox_push_kind(outbox_kind_t kind, char *json)
 {
     if (json == NULL) return;
     size_t len = strlen(json);
     if (lock == NULL || len == 0 || len > PIECE_OUTBOX_MAX_PIECE || json[len - 1] != '}') {
-        ESP_LOGE(TAG, "piece not queued (len=%u)", (unsigned)len);
+        ESP_LOGE(TAG, "%s not queued (len=%u)", kind == OUTBOX_KIND_SESSION ? "session event" : "piece",
+                 (unsigned)len);
         free(json);
         dropped++;
         return;
@@ -64,22 +66,25 @@ void piece_outbox_push(char *json)
     while (count > 0 && (count == PIECE_OUTBOX_MAX_PIECES || bytes + len > PIECE_OUTBOX_MAX_BYTES)) {
         drop_head_locked();
         dropped++;
-        ESP_LOGW(TAG, "queue full: dropped oldest piece (%lu dropped since boot)",
+        ESP_LOGW(TAG, "queue full: dropped oldest entry (%lu dropped since boot)",
                  (unsigned long)dropped);
     }
     slot_t *s = &ring[(head + count) % PIECE_OUTBOX_MAX_PIECES];
     s->json = json;
     s->len  = len;
     s->id   = next_id++;
+    s->kind = kind;
     count++;
     bytes += len;
     size_t c = count, b = bytes;
     xSemaphoreGive(lock);
 
-    ESP_LOGI(TAG, "queued piece (%u waiting, %u bytes)", (unsigned)c, (unsigned)b);
+    ESP_LOGI(TAG, "queued %s (%u waiting, %u bytes)",
+             kind == OUTBOX_KIND_SESSION ? "session event" : "piece", (unsigned)c, (unsigned)b);
 }
 
-bool piece_outbox_peek_copy(char *buf, size_t buf_size, size_t *len, uint32_t *id)
+bool piece_outbox_peek_copy(char *buf, size_t buf_size, size_t *len, uint32_t *id,
+                            outbox_kind_t *kind)
 {
     if (lock == NULL) return false;
     bool found = false;
@@ -90,10 +95,11 @@ bool piece_outbox_peek_copy(char *buf, size_t buf_size, size_t *len, uint32_t *i
             memcpy(buf, s->json, s->len + 1);
             *len  = s->len;
             *id   = s->id;
+            if (kind) *kind = s->kind;
             found = true;
             break;
         }
-        ESP_LOGE(TAG, "piece too large for send buffer (%u bytes): dropped", (unsigned)s->len);
+        ESP_LOGE(TAG, "entry too large for send buffer (%u bytes): dropped", (unsigned)s->len);
         drop_head_locked();
         dropped++;
     }

@@ -12,6 +12,10 @@
  * RAM only: a reboot or power cut loses what is still queued. When the queue is full the
  * OLDEST piece is dropped (counted in piece_outbox_dropped()).
  *
+ * Phase 4.0: an entry is either a piece or an operator session event (kind below), so both
+ * share one FIFO and reach the broker in the order they happened. The publisher picks the
+ * topic from the kind. Session events are ~200 bytes and use the same caps.
+ *
  * Thread-safe (one mutex). Push may be called from any task, never from an ISR.
  */
 
@@ -24,16 +28,23 @@
 #define PIECE_OUTBOX_MAX_BYTES   (48 * 1024)   /* no PSRAM on this board: keep it modest */
 #define PIECE_OUTBOX_MAX_PIECE   4000          /* fits the 4096-byte MQTT buffer with sent_at_ms */
 
+typedef enum {
+    OUTBOX_KIND_PIECE   = 0,   /* stitch/device/<MAC>/pieces */
+    OUTBOX_KIND_SESSION = 1,   /* stitch/device/<MAC>/sessions */
+} outbox_kind_t;
+
 esp_err_t piece_outbox_init(void);
 
 /* Takes ownership of `json` (malloc'd, NUL-terminated, one JSON object ending in '}').
- * Frees it if the piece can't be queued. Never blocks for long. */
-void piece_outbox_push(char *json);
+ * Frees it if it can't be queued. Never blocks for long. */
+void piece_outbox_push_kind(outbox_kind_t kind, char *json);
+static inline void piece_outbox_push(char *json) { piece_outbox_push_kind(OUTBOX_KIND_PIECE, json); }
 
-/* Copies the oldest piece into `buf` (NUL-terminated) and returns its id, so the caller
- * can publish without holding the lock. False if the queue is empty. A piece that doesn't
- * fit in `buf` is dropped (and counted) and the next one is tried. */
-bool piece_outbox_peek_copy(char *buf, size_t buf_size, size_t *len, uint32_t *id);
+/* Copies the oldest entry into `buf` (NUL-terminated) and returns its id and kind, so the
+ * caller can publish without holding the lock. False if the queue is empty. An entry that
+ * doesn't fit in `buf` is dropped (and counted) and the next one is tried. */
+bool piece_outbox_peek_copy(char *buf, size_t buf_size, size_t *len, uint32_t *id,
+                            outbox_kind_t *kind);
 
 /* Removes the oldest piece if it is still `id` (it may already have been dropped by a
  * push into a full queue, in which case nothing happens). */

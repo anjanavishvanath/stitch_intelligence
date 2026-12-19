@@ -1,22 +1,37 @@
 import { useState, useEffect, useRef } from "react";
 import { Link, useParams } from "react-router-dom";
 import api from "../api";
-import { fmtMs, fmtBadge, fmtAgo } from "../utilities/format";
+import { fmtMs, fmtBadge, fmtAgo, fmtDuration, fmtClock, fmtDay } from "../utilities/format";
 import HourlyBarChart from "../components/charts/HourlyBarChart";
 import { PageSkeleton } from "../components/Skeleton";
 
 const REFRESH_MS = 10000;
+const SESSION_DAYS = 7;
+
+// Why a session ended (operator_sessions.end_reason).
+const END_REASON = {
+    button:   "LOG OUT button",
+    idle:     "Idle 30 min",
+    replaced: "Another badge",
+    reboot:   "Node restarted",
+    other:    "Other",
+};
 
 export default function OperatorDetail() {
     const { id } = useParams();
-    const [op,      setOp]      = useState(null);
-    const [missing, setMissing] = useState(false);
+    const [op,       setOp]       = useState(null);
+    const [sessions, setSessions] = useState([]);
+    const [missing,  setMissing]  = useState(false);
     const pollRef = useRef(null);
 
     const refresh = async () => {
         try {
-            const res = await api.get(`/operators/${id}`);
+            const [res, sess] = await Promise.all([
+                api.get(`/operators/${id}`),
+                api.get(`/operators/${id}/sessions`, { params: { days: SESSION_DAYS } }),
+            ]);
             setOp(res.data);
+            setSessions(sess.data);
         } catch (e) {
             if (e.response?.status === 404) setMissing(true);
             console.log("operator refresh failed:", e);
@@ -44,6 +59,9 @@ export default function OperatorDetail() {
 
     const t = op.today ?? {};
     const stitching = t.stitching_ratio_pct;
+    // Prefer pieces per logged-in hour (Phase 4.0 sessions); fall back to first-to-last piece.
+    const perAttended = t.pieces_per_attended_hour;
+    const perHour = perAttended ?? t.pieces_per_hour;
 
     return (
         <div className="page">
@@ -64,9 +82,15 @@ export default function OperatorDetail() {
 
             <section className="summary-strip">
                 <Kpi label="Pieces today" value={t.pieces_today ?? 0} sub="completed + abandoned" accent="info" />
+                <Kpi label="Logged in today"
+                     value={fmtDuration(t.attended_ms)}
+                     sub={t.attended_ms == null ? "no badge sessions today"
+                          : `${t.sessions_today} session${t.sessions_today === 1 ? "" : "s"}`}
+                     accent={t.attended_ms == null ? "muted" : "info"} />
                 <Kpi label="Pieces / hour"
-                     value={t.pieces_per_hour != null ? t.pieces_per_hour.toFixed(1) : "—"}
-                     sub="first to last piece today" accent="muted" />
+                     value={perHour != null ? perHour.toFixed(1) : "—"}
+                     sub={perAttended != null ? "per logged-in hour" : "first to last piece today"}
+                     accent="muted" />
                 <Kpi label="Avg cycle" value={fmtMs(t.avg_cycle_time_ms)} sub="per piece" accent="muted" />
                 <Kpi label="Stitching ratio"
                      value={stitching != null ? `${stitching.toFixed(1)}%` : "—"}
@@ -109,6 +133,8 @@ export default function OperatorDetail() {
             </section>
 
             <HourlyBarChart hourly={t.hourly ?? []} />
+
+            <SessionList sessions={sessions} />
         </div>
     );
 }
@@ -120,5 +146,42 @@ function Kpi({ label, value, sub, accent }) {
             <div className="summary-stat__value">{value}</div>
             <div className="summary-stat__sub">{sub}</div>
         </div>
+    );
+}
+
+// Badge logins of the last SESSION_DAYS days, newest first.
+function SessionList({ sessions }) {
+    return (
+        <section className="section">
+            <h2 className="section-title">Logins, last {SESSION_DAYS} days</h2>
+            {sessions.length === 0 ? (
+                <div className="empty-state">
+                    <p>No badge logins recorded. Machines need node firmware with session events.</p>
+                </div>
+            ) : (
+                <table className="data-table operator-table session-table">
+                    <thead>
+                        <tr><th>Day</th><th>Machine</th><th>In</th><th>Out</th><th>Logged in</th><th>Pieces</th><th>Ended by</th></tr>
+                    </thead>
+                    <tbody>
+                        {sessions.map(s => (
+                            <tr key={s.id} className={s.open ? "session-table__row--open" : undefined}>
+                                <td>{fmtDay(s.started_at)}</td>
+                                <td>{s.machine?.name ?? <span className="text-faint">unpaired</span>}</td>
+                                <td>{fmtClock(s.started_at)}</td>
+                                <td>{s.open ? <span className="badge badge-success">Logged in</span> : fmtClock(s.ended_at)}</td>
+                                <td>{fmtDuration(s.duration_ms)}</td>
+                                <td>{s.pieces}</td>
+                                <td className="text-muted">{s.open ? "—" : (END_REASON[s.end_reason] ?? s.end_reason)}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            )}
+            <p className="text-xs text-faint mt-2">
+                An idle auto-logout ends the session at the last stitch, so the 30 min wait is not
+                counted. A session still open on a node that stopped reporting counts until its last piece.
+            </p>
+        </section>
     );
 }

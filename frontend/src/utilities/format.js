@@ -31,3 +31,24 @@ export function normalizeBadge(raw) {
     const uid = (raw || "").replace(/[\s:-]/g, "").toUpperCase();
     return /^(?:[0-9A-F]{2}){4,10}$/.test(uid) ? uid : null;
 }
+
+// 22_320_000 -> "6 h 12 min"; under an hour "37 min"; under a minute "45 s".
+export function fmtDuration(ms) {
+    if (ms == null) return "—";
+    const totalMin = Math.floor(ms / 60000);
+    if (totalMin < 1) return `${Math.max(0, Math.round(ms / 1000))} s`;
+    const h = Math.floor(totalMin / 60), m = totalMin % 60;
+    return h ? `${h} h ${m} min` : `${m} min`;
+}
+
+// ISO timestamp -> "08:14" in the browser's time zone.
+export function fmtClock(iso) {
+    if (!iso) return "—";
+    return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+// ISO timestamp -> "Fri 19 Dec" in the browser's time zone.
+export function fmtDay(iso) {
+    if (!iso) return "—";
+    return new Date(iso).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+}

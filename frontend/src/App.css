@@ -1374,6 +1374,10 @@ form h3 {
 .operator-table .data-table__actions { white-space: nowrap; }
 .operator-table .data-table__actions .btn + .btn { margin-left: var(--space-2); }
 
+/* Operator sessions (Phase 4.0) */
+.session-table td { white-space: nowrap; }
+.session-table__row--open td { background-color: rgba(76, 175, 80, 0.06); }
+
 .unknown-badges {
     border-left: 3px solid var(--warning-color);
     padding-left: var(--space-4);
