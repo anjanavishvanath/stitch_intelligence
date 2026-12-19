@@ -4,6 +4,7 @@ import api from "../api";
 import { SkeletonCards } from "../components/Skeleton";
 import { useAuth } from "../utilities/AuthProvider";
 import { canEdit } from "../utilities/roles";
+import { fmtBadge, fmtClock } from "../utilities/format";
 
 const REFRESH_MS = 5000;
 
@@ -155,9 +156,7 @@ function MachineCard({ machine, allDevices, expanded, onToggleExpand, onChanged 
 
             <p className="text-sm" style={{ marginTop: "var(--space-2)" }}>
                 <span className="text-muted">Operator: </span>
-                {machine.current_operator
-                    ? <Link to={`/operators/${machine.current_operator.id}`} className="text-highlight">{machine.current_operator.name}</Link>
-                    : <span className="text-faint">none in the last 30 min</span>}
+                <CurrentOperator op={machine.current_operator} />
             </p>
 
             {/* Today's rollup */}
@@ -451,4 +450,21 @@ function fmtPct(v) {
 function isFresh(iso) {
     if (!iso) return false;
     return Date.now() - new Date(iso).getTime() < 30_000;
+}
+
+// Operator at the machine now. From the open login session on Phase 4.0 firmware (may be a
+// badge nobody has registered yet), or from the latest piece on older firmware.
+function CurrentOperator({ op }) {
+    if (!op) return <span className="text-faint">nobody logged in</span>;
+    const who = op.id
+        ? <Link to={`/operators/${op.id}`} className="text-highlight">{op.name}</Link>
+        : <Link to="/operators" className="text-warning" title="Register this badge on the Operators page">
+              Unregistered badge <span className="badge-chip">{fmtBadge(op.badge_uid)}</span>
+          </Link>;
+    return (
+        <>
+            {who}
+            {op.since && <span className="text-faint"> · since {fmtClock(op.since)}</span>}
+        </>
+    );
 }

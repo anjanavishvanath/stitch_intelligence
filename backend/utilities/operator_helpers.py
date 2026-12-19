@@ -1,4 +1,5 @@
 """Operators API (Phase 3.4): CRUD, badge registration and today's per-operator numbers.
+Phase 4.0 adds each operator's login/logout sessions.
 
 Every handler takes org_id from the verified JWT (current_org_id), never from the request.
 Roles are enforced in main.py: reads for any org member, writes for admin + supervisor.
@@ -16,6 +17,7 @@ from .db_helpers import (
     get_operators_for_org,
     get_operator_for_org,
     get_operator_today,
+    get_operator_sessions,
     get_unknown_badges,
 )
 
@@ -151,4 +153,19 @@ def unknown_badges_route():
         return jsonify(get_unknown_badges(org_id, days)), 200
     except Exception as e:
         print(f"Error listing unknown badges for org {org_id}: {e}")
+        return jsonify({"msg": "Internal server error"}), 500
+
+
+def operator_sessions_route(operator_id: int):
+    org_id = current_org_id()
+    if get_operator_for_org(operator_id, org_id) is None:
+        return jsonify({"msg": "Operator not found"}), 404
+    try:
+        days = int(request.args.get("days", 7))
+    except (TypeError, ValueError):
+        days = 7
+    try:
+        return jsonify(get_operator_sessions(operator_id, org_id, days)), 200
+    except Exception as e:
+        print(f"Error listing sessions of operator {operator_id} for org {org_id}: {e}")
         return jsonify({"msg": "Internal server error"}), 500

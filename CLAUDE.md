@@ -22,7 +22,7 @@ Everything runs on **Fly.io** as three separate apps sharing a region:
 
 **Database:** Neon Postgres (managed). Tables (see `sql/init_schema.sql`):
 `organizations`, `users`, `invitations`, `refresh_tokens`, `provisioning_tokens`,
-`machines`, `devices`, `lines`, `line_stations`, `operators`, `pieces`. No TimescaleDB — plain
+`machines`, `devices`, `lines`, `line_stations`, `operators`, `pieces`, `operator_sessions`. No TimescaleDB — plain
 Postgres. Every org-owned table carries `org_id` (FK to `organizations`). Pieces are
 indexed on `(org_id | device_mac | machine_id | line_id | operator_id, received_at DESC)`,
 with FK `ON DELETE SET NULL` for the machine/line/operator snapshots. `pieces.received_at` is
@@ -36,14 +36,17 @@ migrations by CI. Roles: `stitch_migrator` owns the tables and runs migrations;
 
 **MQTT auth:** per-device username (MAC) + password issued at activation,
 stored in Mosquitto's `dynamic-security.json` on a persistent volume.
-Topic namespace: `stitch/device/<MAC>/pieces`.
-Each device has its own dynsec role `device-<MAC>` whose only ACL is
-`publishClientSend allow stitch/device/<MAC>/pieces`, so a device can't publish as another
+Topic namespace: `stitch/device/<MAC>/pieces` and `stitch/device/<MAC>/sessions` (Phase 4.0).
+Each device has its own dynsec role `device-<MAC>` whose only ACLs are
+`publishClientSend allow` on those two topics, so a device can't publish as another
 MAC (the ingestor trusts the MAC in the topic). `broker_admin.py` creates and assigns the
 role at activation and deletes it on revoke. Note: the dynsec plugin does **not** expand
 `%u`/`%c` in ACL topics (only the acl_file plugin does), hence one role per device.
 The ingestor client uses role `subscriber-all`. Existing devices were moved off the old
-shared `device` role with `backend/scripts/migrate_device_roles.py` (dry run, then `--apply`).
+shared `device` role with `backend/scripts/migrate_device_roles.py` (dry run, then `--apply`),
+and given the sessions ACL with `backend/scripts/add_sessions_acl.py` (dry run, then `--apply`).
+Mosquitto 2.0 PUBACKs and silently drops a denied QoS 1 publish from an MQTT 3.1.1 client, so
+a missing ACL loses messages without any error on the device: ACLs go in before firmware.
 
 ## Repository layout
 
@@ -64,7 +67,12 @@ Stitch_Intelligence/
 │   │   ├── badge_uid.py            # NFC badge UID normalising (shared by API + ingestor)
 │   │   └── broker_admin.py         # Mosquitto dynsec control client (per-device client + role device-<MAC>)
 │   ├── scripts/
-│   │   └── create_platform_admin.py # One-off: create the platform admin (no HTTP route for this)
+│   │   ├── create_platform_admin.py # One-off: create the platform admin (no HTTP route for this)
+│   │   ├── migrate_device_roles.py  # One-off: shared `device` role -> per-device roles
+│   │   └── add_sessions_acl.py      # One-off (Phase 4.0): add the sessions ACL to every device role
+│   ├── test_scripts/
+│   │   ├── test_tenancy.py          # org isolation, auth, devices, pieces, operators
+│   │   └── test_sessions.py         # operator sessions (Phase 4.0); needs a fresh schema
 │   └── fly.toml
 ├── frontend/
 │   ├── src/
@@ -82,7 +90,7 @@ Stitch_Intelligence/
 │   │   │   ├── LineDetail.jsx      # Station strip with bottleneck highlight, add/remove/reorder
 │   │   │   ├── MachinesPage.jsx    # Machine CRUD + device pair/unpair, current operator
 │   │   │   ├── OperatorsPage.jsx   # Operator roster, badge registration, unknown badges
-│   │   │   ├── OperatorDetail.jsx  # One operator: today's KPIs, per-machine comparison, hourly chart
+│   │   │   ├── OperatorDetail.jsx  # One operator: today's KPIs, logged-in time, per-machine comparison, hourly chart, logins
 │   │   │   └── SensorsPage.jsx     # Device list + provisioning (admin only)
 │   │   ├── App.jsx                 # Top nav (Dashboard/Lines/Machines/Operators/Sensors)
 │   │   └── App.css                 # Custom design system — no Tailwind
@@ -95,10 +103,11 @@ Stitch_Intelligence/
 ├── firmware/
 │   ├── firmware_v0.4_esp_idf/      # Production firmware
 │   │   ├── main/hardware_config.h  # PCB pinout — single source of truth
-│   │   └── main/piece_outbox.c     # RAM queue of pieces awaiting the broker's PUBACK
+│   │   ├── main/piece_outbox.c     # RAM queue of pieces + session events awaiting the broker's PUBACK
+│   │   └── main/state.c            # mutex-protected runtime state; operator login/logout + session event queue
 │   └── pulse_test/                 # Isolated PCNT pulse-counter for bench debugging
 ├── tools/
-│   └── device_simulator.py         # Publishes piece JSON like the firmware (--operator-uid, --duplicate, --age-sec, --legacy)
+│   └── device_simulator.py         # Publishes piece + session JSON like the firmware (--operator-uid, --duplicate, --age-sec, --legacy, --no-sessions, --event)
 └── sql/
     ├── migrations/                 # dbmate migrations, NNN_name.sql — the only way Neon changes
     ├── init_schema.sql             # full-schema snapshot for local Docker; must match migrations (CI-checked)
@@ -119,10 +128,11 @@ with `idf.py`. `main.c` boot sequence:
 3. Arm the **PCNT peripheral** for the stitch pulse (hardware edge counter
    with a 1 µs nanosecond glitch filter — no ISR, no software debounce).
 4. Attach ISRs for foot / trim / wiper buttons (20 ms debounce in ISR).
-5. Run the segmentation state machine; push each piece into the RAM outbox. A publisher
-   task (core 0) sends the oldest queued piece at QoS 1, stamps `sent_at_ms`, and removes it
-   only after the broker's PUBACK (10 s timeout, then resend). Outbox: 64 pieces / 48 KB,
-   drops the oldest when full; a reboot loses what is still queued.
+5. Queue one `boot` session event, then run the segmentation state machine; push each piece
+   and each operator login/logout event into the RAM outbox. A publisher task (core 0) sends
+   the oldest entry at QoS 1 (pieces topic or sessions topic by entry kind), stamps
+   `sent_at_ms`, and removes it only after the broker's PUBACK (10 s timeout, then resend).
+   Outbox: 64 entries / 48 KB, drops the oldest when full; a reboot loses what is still queued.
 
 **Peripherals on shared I²C bus:**
 
@@ -133,6 +143,7 @@ with `idf.py`. `main.c` boot sequence:
   again does nothing. Logout = "LOG OUT" button on the LCD, or auto-logout after
   `OPERATOR_IDLE_LOGOUT_MS` (30 min) without a stitch. Reboot = logged out. The operator
   is latched when a piece starts and sent as `operator_uid` (uppercase hex, no separators).
+  Every login/logout also goes out as a session event (see "Operator session events").
 
 **Other peripherals:**
 
@@ -189,6 +200,36 @@ uses `sent_at_ms - piece_completed_at_ms` as the piece's age.
 pre-3.4 firmware never sends it. The ingestor normalises it (strips spaces/colons,
 uppercases) and stores NULL for anything that isn't 4-10 bytes of hex, without dropping
 the piece.
+
+**Operator session events** (Phase 4.0, QoS 1 on `stitch/device/<MAC>/sessions`, same outbox
+as pieces so the order is preserved). The piece JSON is unchanged.
+
+```json
+{
+  "device_mac": "AA:BB:CC:DD:EE:FF",
+  "boot_id": 2864434397,
+  "event_seq": 7,
+  "type": "logout",
+  "operator_uid": "04A1B2C3",
+  "reason": "idle",
+  "event_at_ms": 734100,
+  "last_activity_ms": 633900,
+  "sent_at_ms": 734600
+}
+```
+
+- `type`: `boot` (once per boot, first in the stream, no operator), `login` (`reason`
+  `badge`), `logout` (`reason` `button` | `idle` | `replaced`).
+- A badge swap is `logout(replaced)` for the old badge, then `login` for the new one.
+- `event_seq` restarts at 1 every boot (own counter, not `piece_seq`).
+- `last_activity_ms` (logout only): for `idle`, the last stitch (or the login time if no
+  stitch); otherwise equal to `event_at_ms`. The backend ends an idle session there, so the
+  30 min wait before an auto-logout is never attended time.
+- Times are uptime ms; the event time is backdated by `sent_at_ms - event_at_ms` like pieces.
+- Firmware before 4.0 sends no session events: those devices have no sessions, and attended
+  time shows as unknown for them. The firmware queues events in `state.c` (inside the state
+  mutex, so the queue order is the state order, 8 deep, never blocking) and the segmentation
+  loop turns them into JSON.
 
 To force re-provisioning: put a fresh SLPT in `SLPT`, set `DEBUG_FORCE_REACTIVATION 1`
 and flash. The NVS wipe runs once per firmware build (keyed on the ELF SHA-256, stored
@@ -260,6 +301,27 @@ No DELETE: deactivate instead. Registering a badge can back-fill that org's piec
 (`backfill_days`, max 30), only where `operator_id IS NULL`. A machine's "current operator"
 is the operator of its latest piece if it arrived within 30 min. Badge UIDs are not secret
 (clonable), so attribution is analytics, not proof of identity.
+
+**Operator sessions (Phase 4.0).** `operator_sessions`: one row per badge login on a device,
+snapshotting `org_id`, `machine_id`, `line_id` and `operator_id` (ACTIVE holder of the badge in
+the device's org, NULL if unregistered) at login. `ended_at` NULL = still logged in; a partial
+unique index allows one open session per device. `db_helpers.insert_session_event` returns
+`ok` / `duplicate` / `unknown_device` / `invalid` / `no_open_session`:
+- `login`: duplicate if `(device_mac, boot_id, login_seq)` exists; otherwise closes whatever is
+  still open on the device (`replaced`) and inserts.
+- `logout`: closes the open session of that badge on that boot; `idle` ends at the last activity.
+- Any event (incl. `boot`) closes the device's open sessions from other boots at their last
+  activity (newest piece of that device + boot in the session, else its start), reason `reboot`.
+- Queries treat an open session as running until now while it shows activity within
+  `SESSION_IDLE_LIMIT_MIN` (30), else as ended at its last activity (dead node, lost logout).
+- Attended time today = this operator's sessions clipped to the org day, merged with
+  `range_agg` so the same badge on two machines isn't counted twice.
+- API: `GET /api/operators/<id>/sessions?days=7` (any role, max 30 days); operator `today`
+  gains `sessions_today`, `attended_ms`, `pieces_per_attended_hour` (NULL without sessions).
+  A machine's `current_operator` comes from the open session on devices that send sessions
+  (`source: "session"`, with `since` and `badge_uid`, `id` NULL for an unregistered badge),
+  else from the latest piece within 30 min (`source: "piece"`).
+- Registering a badge with `backfill_days` also fills `operator_id` on that badge's sessions.
 
 **Lines and stations.** A `line` has an ordered list of `line_stations`,
 each referencing one machine. `line_stations` has `UNIQUE(machine_id)` so a
@@ -379,8 +441,8 @@ fly machine start <id>
   `SLPT` (fresh token from dashboard, single-use). The build stops with `#error` if missing.
 - `main.c`: `ACTIVATION_URL`, `MQTT_BROKER_URI` (not secret)
 
-**Known gap:** the firmware outbox is RAM only, so pieces still queued at a reboot or power
-cut are lost. A flash-backed outbox is planned (see `scope/progress.md` "Data integrity").
+**Known gap:** the firmware outbox is RAM only, so pieces and session events still queued at
+a reboot or power cut are lost (a lost logout is closed at the next boot event). A flash-backed outbox is planned (see `scope/progress.md` "Data integrity").
 
 ## Current phase
 
@@ -390,8 +452,9 @@ is the frozen original proposal and should not be edited.
 
 Headline: Phase 3 complete (machines, dashboard, lines + bottleneck
 detection). PCNT-based stitch counting shipped. **Phase 3.4 Operators +
-NFC shipped (migration 002, verified 2026-12-13)**. Next: the Phase 4 efficiency-analytics core (standard
-times, operator/line efficiency, bottleneck trends). A maintenance module
+NFC shipped (migration 002, verified 2026-12-13)**. Phase 4 started with 4.0 operator
+sessions (migration 004). Next: 4.1 standard times, then operator/line efficiency and
+bottleneck trends. A maintenance module
 (Phase 5) is explicitly held until the analytics core is trusted in
 production.
 

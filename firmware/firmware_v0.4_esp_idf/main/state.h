@@ -78,3 +78,38 @@ bool state_get_operator(char *out, size_t n);
 /* Log out if nobody has stitched for idle_limit_ms since max(last_stitch_ms, login).
  * Returns true if it logged someone out. */
 bool state_operator_idle_logout(uint32_t last_stitch_ms, uint32_t now_ms, uint32_t idle_limit_ms);
+
+/*
+ * Operator session events (Phase 4.0).
+ * Every login and logout above also queues one of these (inside the same lock, so the
+ * queue order is the order the state changed in). A badge swap queues LOGOUT(REPLACED)
+ * for the old badge, then LOGIN for the new one. The segmentation loop drains the queue
+ * with state_session_event_receive() and publishes each event on
+ * stitch/device/<MAC>/sessions. Producers never block: if the queue is full the event is
+ * dropped and logged (the ingestor still closes the session on the next login or reboot).
+ */
+#define SESSION_EVENT_QUEUE_LEN  8
+
+typedef enum {
+    SESSION_EV_LOGIN,
+    SESSION_EV_LOGOUT,
+} session_event_type_t;
+
+typedef enum {
+    SESSION_END_NONE,       /* login */
+    SESSION_END_BUTTON,     /* LCD "LOG OUT" */
+    SESSION_END_IDLE,       /* OPERATOR_IDLE_LOGOUT_MS without a stitch */
+    SESSION_END_REPLACED,   /* another badge tapped in */
+} session_end_reason_t;
+
+typedef struct {
+    session_event_type_t type;
+    session_end_reason_t reason;
+    char                 uid[OPERATOR_UID_MAX];
+    uint32_t             t_ms;              /* ms since boot when it happened */
+    uint32_t             last_activity_ms;  /* idle logout: last stitch (or login); else = t_ms */
+} session_event_t;
+
+/* Non-blocking. True and *out filled if an event was waiting. */
+bool        state_session_event_receive(session_event_t *out);
+const char *session_end_reason_name(session_end_reason_t r);

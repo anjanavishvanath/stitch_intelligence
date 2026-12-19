@@ -125,8 +125,7 @@ auto-logs out; the piece belongs to the operator logged in when it started.
 - ✅ MQTT: per-device dynsec role `device-<MAC>` (publish only to its own pieces topic),
   replacing the shared `device` role. Migration script `backend/scripts/migrate_device_roles.py`.
 - 🔭 3.4b: operator **name** on the LCD (needs a backend → device MQTT topic + ACL).
-- 🔭 Operator sessions (login/logout events) for attended time — needed by Phase 4
-  efficiency (standard minutes ÷ attended minutes). New events topic + ACL.
+- 🚧 Operator sessions (login/logout events) for attended time: moved to Phase 4.0 below.
 
 **Done when:** a piece arriving at the dashboard shows which operator sewed
 it, and the operators page can register / deactivate badges.
@@ -152,13 +151,32 @@ Proposal: https://claude.ai/artifact/XPeAgHHfmGycP2TLByjQqC
   to 30 s) retries forever; before this the node stayed offline after any AP outage.
 - 🔭 Flash-backed outbox so a reboot during an outage loses nothing (overlaps Phase 7
   "store-and-forward").
-- 🔭 Operator sessions (login/logout events) for attended time, see Phase 3.4.
+- 🚧 Operator sessions (login/logout events) for attended time: Phase 4.0 below.
 
 ---
 
 ## Phase 4 — Efficiency analytics core 🔭
 
 This is the North Star. Depends on Phase 3.4 for operator attribution.
+
+### 4.0 Operator sessions 🚧 (built 2026-12-19, not deployed)
+Attended time is the denominator of operator efficiency (standard minutes ÷ attended
+minutes). Plan: https://claude.ai/artifact/FgtyZC8hKyjfQBGyWuQStL (approved 2026-12-19).
+- 🚧 Firmware: badge login/logout (incl. swap and idle auto-logout) and one `boot` event per
+  boot go through the existing outbox to `stitch/device/<MAC>/sessions`. Piece JSON unchanged.
+- 🚧 Broker: per-device role also allows the sessions topic (`broker_admin.py`); existing
+  roles get it from `backend/scripts/add_sessions_acl.py`. Must run before new firmware.
+- 🚧 Migration `004_operator_sessions`: one row per login, snapshot of org/machine/line/operator,
+  one open session per device, idempotent on (device_mac, boot_id, login_seq).
+- 🚧 Ingestor + API: idle logout ends at the last stitch; a reboot closes the old session at
+  its last piece; attended time today merged with `range_agg`; `GET /api/operators/<id>/sessions`;
+  current operator from the open session; badge back-fill covers sessions.
+- 🚧 Dashboard: "Logged in today" + pieces per logged-in hour and a 7-day login list on the
+  operator page; "since 08:14" / unregistered badge on the machine card.
+- Tests: `test_sessions.py` (44 checks) + `test_tenancy.py` pass; dbmate up/rollback/up equals
+  `init_schema.sql`; simulator → local Mosquitto 2.0 → ingestor end to end; `state.c` +
+  outbox host-tested with ASan. Firmware not compiled in the cloud container (no ESP-IDF).
+- Deploy order: migration (CI) → backend → `add_sessions_acl.py --apply` → frontend → firmware.
 
 ### 4.1 Standard times
 - 🔭 `sku` table (SKU / garment style) with target `standard_time_ms` per
