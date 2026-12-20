@@ -82,6 +82,14 @@ export default function OperatorDetail() {
 
             <section className="summary-strip">
                 <Kpi label="Pieces today" value={t.pieces_today ?? 0} sub="completed + abandoned" accent="info" />
+                <Kpi label="Efficiency today"
+                     value={t.efficiency_pct != null ? `${t.efficiency_pct.toFixed(0)}%` : "—"}
+                     sub={t.efficiency_pct != null
+                          ? `${fmtDuration(t.earned_ms)} standard earned`
+                            + (t.pieces_without_standard ? ` · ${t.pieces_without_standard} pieces without a standard` : "")
+                          : t.pieces_today && t.pieces_without_standard === t.pieces_today
+                            ? "no piece had a standard today" : "needs logged-in time + standards"}
+                     accent={t.efficiency_pct == null ? "muted" : t.efficiency_pct >= 85 ? "success" : t.efficiency_pct >= 60 ? "warning" : "error"} />
                 <Kpi label="Logged in today"
                      value={fmtDuration(t.attended_ms)}
                      sub={t.attended_ms == null ? "no badge sessions today"
@@ -127,8 +135,8 @@ export default function OperatorDetail() {
                     </table>
                 )}
                 <p className="text-xs text-faint mt-2">
-                    Compared with everyone else's pieces on the same machine today. Standard-time
-                    efficiency (% of target) comes with Phase 4.
+                    Compared with everyone else's pieces on the same machine today. Efficiency
+                    (above) uses the standard of each piece's operation; set styles on the Lines page.
                 </p>
             </section>
 

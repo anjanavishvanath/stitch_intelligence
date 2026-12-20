@@ -169,6 +169,59 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_operators_org_badge_active
 
 
 -- ============================================================
+-- Standard times (Phase 4.1, migration 005). Must come before pieces (FKs).
+-- styles = garment style; style_operations = its operation bulletin with the standard time
+-- per piece; line_style_runs = which style a line runs since when (one open run per line);
+-- station_operations = which operation a station does for a style.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS styles (
+    id          SERIAL      PRIMARY KEY,
+    org_id      INTEGER     NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    code        TEXT        NOT NULL,
+    name        TEXT,
+    active      BOOLEAN     NOT NULL DEFAULT TRUE,
+    created_by  INTEGER     REFERENCES users(id) ON DELETE SET NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_styles_org_code UNIQUE (org_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS style_operations (
+    id               SERIAL      PRIMARY KEY,
+    org_id           INTEGER     NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    style_id         INTEGER     NOT NULL REFERENCES styles(id) ON DELETE CASCADE,
+    seq              INTEGER     NOT NULL,
+    name             TEXT        NOT NULL,
+    standard_time_ms INTEGER     NOT NULL,
+    active           BOOLEAN     NOT NULL DEFAULT TRUE,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_style_operations_std CHECK (standard_time_ms BETWEEN 1 AND 3600000)
+);
+CREATE INDEX IF NOT EXISTS idx_style_operations_style ON style_operations (style_id, seq);
+
+CREATE TABLE IF NOT EXISTS line_style_runs (
+    id          BIGSERIAL   PRIMARY KEY,
+    org_id      INTEGER     NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    line_id     INTEGER     NOT NULL REFERENCES lines(id) ON DELETE CASCADE,
+    style_id    INTEGER     NOT NULL REFERENCES styles(id),
+    started_at  TIMESTAMPTZ NOT NULL,
+    ended_at    TIMESTAMPTZ,
+    created_by  INTEGER     REFERENCES users(id) ON DELETE SET NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_line_style_runs_order CHECK (ended_at IS NULL OR ended_at >= started_at)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_line_style_runs_open ON line_style_runs (line_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_line_style_runs_line ON line_style_runs (line_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS station_operations (
+    org_id          INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    line_station_id INTEGER NOT NULL REFERENCES line_stations(id) ON DELETE CASCADE,
+    style_id        INTEGER NOT NULL REFERENCES styles(id) ON DELETE CASCADE,
+    operation_id    INTEGER NOT NULL REFERENCES style_operations(id) ON DELETE CASCADE,
+    PRIMARY KEY (line_station_id, style_id)
+);
+
+
+-- ============================================================
 -- Pieces — one row per completed (or abandoned) sewing cycle.
 -- org_id, machine_id, line_id and operator_id are SNAPSHOTTED at ingest time from the device's
 -- current state. Pieces from a MAC with no devices row are dropped by the ingestor.
@@ -196,7 +249,10 @@ CREATE TABLE IF NOT EXISTS pieces (
     operator_id           INTEGER   REFERENCES operators(id) ON DELETE SET NULL,  -- snapshot at ingest (Phase 3.4)
     operator_badge_uid    TEXT,                                                  -- raw badge from the piece JSON
     boot_id               BIGINT,                         -- random per device boot (003); NULL from older firmware
-    ingested_at           TIMESTAMPTZ DEFAULT now()       -- when the row was written; received_at = estimated completion time
+    ingested_at           TIMESTAMPTZ DEFAULT now(),      -- when the row was written; received_at = estimated completion time
+    style_id              INTEGER REFERENCES styles(id)           ON DELETE SET NULL,  -- snapshot at ingest (005)
+    operation_id          INTEGER REFERENCES style_operations(id) ON DELETE SET NULL,  -- snapshot at ingest (005)
+    standard_time_ms      INTEGER                         -- standard of that operation when the piece was sewn; NULL = none
 );
 CREATE INDEX IF NOT EXISTS idx_pieces_org_recv     ON pieces (org_id,     received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pieces_device_recv  ON pieces (device_mac, received_at DESC);

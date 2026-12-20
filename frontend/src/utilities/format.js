@@ -52,3 +52,15 @@ export function fmtDay(iso) {
     if (!iso) return "—";
     return new Date(iso).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
 }
+
+// Standard time (ms per piece) as SMV, the "standard minute value" IE staff quote: 30000 -> "0.50".
+export function fmtSmv(ms) {
+    if (ms == null) return "—";
+    return (ms / 60000).toFixed(2);
+}
+
+// Seconds with one decimal: 30000 -> "30.0 s".
+export function fmtSec(ms) {
+    if (ms == null) return "—";
+    return `${(ms / 1000).toFixed(1)} s`;
+}

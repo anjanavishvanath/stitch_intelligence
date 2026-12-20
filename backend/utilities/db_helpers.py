@@ -11,6 +11,7 @@ Day filters are written as `received_at >= <day start>` so they can use the
 
 import json
 import os
+from datetime import timedelta
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
@@ -614,6 +615,10 @@ def insert_piece(device_mac: str, p: dict) -> str:
     received_at is the estimated completion time: arrival minus the piece's age when the
     firmware sends `sent_at_ms`, else arrival. ingested_at (column default) is the arrival.
 
+    Phase 4.1: style_id, operation_id and standard_time_ms come from the line's style run
+    covering received_at and the station's operation for that style (NULL when any link is
+    missing). Copied, so re-timing an operation later never changes past pieces.
+
     Returns PIECE_INSERTED, PIECE_DUPLICATE or PIECE_UNKNOWN_DEVICE (the MAC has no devices
     row - e.g. a device that was removed, or a client publishing under a MAC nobody activated).
     """
@@ -628,7 +633,8 @@ def insert_piece(device_mac: str, p: dict) -> str:
                 adjustment_count, trim_and_wipe_time_ms,
                 status, segments,
                 operator_id, operator_badge_uid,
-                boot_id, received_at
+                boot_id, received_at,
+                style_id, operation_id, standard_time_ms
             )
             SELECT
                 d.org_id, d.device_mac, d.machine_id, ls.line_id, :piece_seq,
@@ -640,11 +646,21 @@ def insert_piece(device_mac: str, p: dict) -> str:
                 :status, CAST(:segments AS JSONB),
                 o.id, CAST(:badge_uid AS TEXT),
                 CAST(:boot_id AS BIGINT),
-                now() - COALESCE(CAST(:age_ms AS BIGINT), 0) * INTERVAL '1 millisecond'
-            FROM devices d
+                ts.t,
+                r.style_id, op.id, op.standard_time_ms
+            FROM (SELECT now() - COALESCE(CAST(:age_ms AS BIGINT), 0) * INTERVAL '1 millisecond' AS t) ts
+            CROSS JOIN devices d
             LEFT JOIN line_stations ls ON ls.machine_id = d.machine_id
             LEFT JOIN operators o
                    ON o.org_id = d.org_id AND o.badge_uid = :badge_uid AND o.active
+            -- Phase 4.1: the style run covering the piece's own time, then this station's operation.
+            LEFT JOIN line_style_runs r
+                   ON r.line_id = ls.line_id AND r.org_id = d.org_id
+                  AND r.started_at <= ts.t AND (r.ended_at IS NULL OR r.ended_at > ts.t)
+            LEFT JOIN station_operations so
+                   ON so.line_station_id = ls.id AND so.style_id = r.style_id AND so.org_id = d.org_id
+            LEFT JOIN style_operations op
+                   ON op.id = so.operation_id AND op.active
             WHERE d.device_mac = :device_mac
             ON CONFLICT DO NOTHING
         '''), {
@@ -1072,10 +1088,13 @@ def get_lines_for_org(org_id: int) -> list:
             SELECT l.id, l.name, l.description, l.created_at,
                    COALESCE(sc.station_count, 0)  AS station_count,
                    lr.pieces_today, lr.avg_cycle_time_ms, lr.avg_stitching_ratio,
-                   lr.last_piece_at
+                   lr.last_piece_at,
+                   st.id AS style_id, st.code AS style_code
             FROM lines l
             LEFT JOIN station_counts sc ON sc.line_id = l.id
             LEFT JOIN line_rollup    lr ON lr.line_id = l.id
+            LEFT JOIN line_style_runs r ON r.line_id = l.id AND r.org_id = :org_id AND r.ended_at IS NULL
+            LEFT JOIN styles st ON st.id = r.style_id AND st.org_id = :org_id
             WHERE l.org_id = :org_id
             ORDER BY l.created_at DESC
         '''), {"org_id": org_id}).fetchall()
@@ -1086,6 +1105,7 @@ def get_lines_for_org(org_id: int) -> list:
         "description":   r.description,
         "created_at":    _iso(r.created_at),
         "station_count": int(r.station_count or 0),
+        "style":         {"id": r.style_id, "code": r.style_code} if r.style_id else None,
         "rollup": {
             "pieces_today":        int(r.pieces_today or 0),
             "avg_cycle_time_ms":   _f(r.avg_cycle_time_ms),
@@ -1104,6 +1124,12 @@ def get_line_for_org(line_id: int, org_id: int) -> dict | None:
         '''), {"line_id": line_id, "org_id": org_id}).fetchone()
         if line is None:
             return None
+        # Phase 4.1: the style the line runs now, if any.
+        run = conn.execute(text('''
+            SELECT r.id, r.started_at, s.id AS style_id, s.code, s.name
+            FROM line_style_runs r JOIN styles s ON s.id = r.style_id AND s.org_id = :org_id
+            WHERE r.line_id = :line_id AND r.org_id = :org_id AND r.ended_at IS NULL
+        '''), {"line_id": line_id, "org_id": org_id}).fetchone()
 
         stations = conn.execute(text(f'''
             WITH per_machine AS (
@@ -1112,7 +1138,10 @@ def get_line_for_org(line_id: int, org_id: int) -> dict | None:
                        AVG(total_cycle_time_ms)       AS avg_cycle_time_ms,
                        AVG(total_stitching_ms::float / NULLIF(total_cycle_time_ms, 0)) AS avg_stitching_ratio,
                        AVG(idle_before_ms)            AS avg_idle_before_ms,
-                       MAX(received_at)               AS last_piece_at
+                       MAX(received_at)               AS last_piece_at,
+                       -- performance vs standard: completed pieces that carry a standard
+                       SUM(standard_time_ms)    FILTER (WHERE status = 'COMPLETED' AND standard_time_ms IS NOT NULL) AS std_sum_ms,
+                       SUM(total_cycle_time_ms) FILTER (WHERE status = 'COMPLETED' AND standard_time_ms IS NOT NULL) AS std_cycle_sum_ms
                 FROM pieces
                 WHERE line_id = :line_id
                   AND org_id = :org_id
@@ -1123,14 +1152,21 @@ def get_line_for_org(line_id: int, org_id: int) -> dict | None:
                    m.id AS machine_id, m.name AS machine_name, m.model AS machine_model,
                    d.id AS device_id, d.device_mac,
                    pm.pieces_today, pm.avg_cycle_time_ms, pm.avg_stitching_ratio,
-                   pm.avg_idle_before_ms, pm.last_piece_at
+                   pm.avg_idle_before_ms, pm.last_piece_at,
+                   pm.std_sum_ms, pm.std_cycle_sum_ms,
+                   op.id AS op_id, op.seq AS op_seq, op.name AS op_name,
+                   op.standard_time_ms AS op_standard_ms
             FROM line_stations ls
             JOIN machines m ON m.id = ls.machine_id
             LEFT JOIN devices d ON d.machine_id = m.id
             LEFT JOIN per_machine pm ON pm.machine_id = m.id
+            LEFT JOIN station_operations so
+                   ON so.line_station_id = ls.id AND so.style_id = :style_id AND so.org_id = :org_id
+            LEFT JOIN style_operations op ON op.id = so.operation_id AND op.active
             WHERE ls.line_id = :line_id
             ORDER BY ls.station_index ASC
-        '''), {"line_id": line_id, "org_id": org_id}).fetchall()
+        '''), {"line_id": line_id, "org_id": org_id,
+               "style_id": run.style_id if run else None}).fetchall()
 
     station_list = []
     max_cycle = None
@@ -1147,7 +1183,13 @@ def get_line_for_org(line_id: int, org_id: int) -> dict | None:
                 "avg_stitching_ratio": _f(s.avg_stitching_ratio),
                 "avg_idle_before_ms":  _f(s.avg_idle_before_ms),
                 "last_piece_at":       _iso(s.last_piece_at),
+                # Standard time earned / cycle time spent, completed pieces with a standard today.
+                "performance_pct":     (float(s.std_sum_ms) * 100.0 / float(s.std_cycle_sum_ms))
+                                       if s.std_cycle_sum_ms else None,
             },
+            # Operation this station does for the style the line runs now.
+            "operation": {"id": s.op_id, "seq": s.op_seq, "name": s.op_name,
+                          "standard_time_ms": s.op_standard_ms} if s.op_id else None,
             "is_bottleneck": False,
         })
         if s.avg_cycle_time_ms is not None and (max_cycle is None or s.avg_cycle_time_ms > max_cycle):
@@ -1166,6 +1208,9 @@ def get_line_for_org(line_id: int, org_id: int) -> dict | None:
         "name":        line.name,
         "description": line.description,
         "created_at":  _iso(line.created_at),
+        "style_run":   {"id": run.id, "started_at": _iso(run.started_at),
+                        "style": {"id": run.style_id, "code": run.code, "name": run.name}}
+                       if run else None,
         "stations":    station_list,
     }
 
@@ -1275,6 +1320,313 @@ def move_station(line_id: int, station_id: int, direction: str, org_id: int) -> 
         conn.execute(text('UPDATE line_stations SET station_index = :idx WHERE id = :id'),
                      {"idx": this_row.station_index + offset, "id": this_row.id})
         return True
+
+
+# ============================================================
+# Standard times (Phase 4.1): styles, operation bulletins, line style runs, station mapping.
+# Every function takes org_id; every id from a request is checked against that org, and so
+# is every link between two ids (operation -> style, station -> line).
+# Standards are SNAPSHOTTED onto pieces at ingest (insert_piece); the only rewrites are an
+# explicit backdated changeover (MAX_STYLE_BACKDATE_H) and filling pieces that have no
+# standard yet when a station gets mapped.
+# ============================================================
+MAX_STYLE_BACKDATE_H = 24
+MAX_OPERATIONS_PER_STYLE = 200
+STYLE_FIELDS = ("code", "name", "active")
+
+
+def _style_row(r) -> dict:
+    return {"id": r.id, "code": r.code, "name": r.name, "active": r.active,
+            "created_at": _iso(r.created_at)}
+
+
+def _operation_row(r) -> dict:
+    return {"id": r.id, "seq": r.seq, "name": r.name, "standard_time_ms": r.standard_time_ms}
+
+
+def get_styles_for_org(org_id: int) -> list:
+    """Every style with its active operation count, total standard time and the lines running it."""
+    with engine.connect() as conn:
+        rows = conn.execute(text('''
+            SELECT s.id, s.code, s.name, s.active, s.created_at,
+                   (SELECT COUNT(*) FROM style_operations o
+                    WHERE o.style_id = s.id AND o.active)                       AS operation_count,
+                   (SELECT COALESCE(SUM(o.standard_time_ms), 0) FROM style_operations o
+                    WHERE o.style_id = s.id AND o.active)                       AS total_standard_ms,
+                   (SELECT COALESCE(json_agg(json_build_object('id', l.id, 'name', l.name)
+                                             ORDER BY l.name), '[]'::json)
+                    FROM line_style_runs r JOIN lines l ON l.id = r.line_id AND l.org_id = :org_id
+                    WHERE r.style_id = s.id AND r.ended_at IS NULL)             AS running_on
+            FROM styles s
+            WHERE s.org_id = :org_id
+            ORDER BY s.active DESC, s.code
+        '''), {"org_id": org_id}).fetchall()
+    out = []
+    for r in rows:
+        st = _style_row(r)
+        st.update({"operation_count": int(r.operation_count),
+                   "total_standard_ms": int(r.total_standard_ms),
+                   "running_on": r.running_on})
+        out.append(st)
+    return out
+
+
+def _style_operations(conn, style_id: int) -> list:
+    rows = conn.execute(text('''
+        SELECT id, seq, name, standard_time_ms FROM style_operations
+        WHERE style_id = :style_id AND active
+        ORDER BY seq, id
+    '''), {"style_id": style_id}).fetchall()
+    return [_operation_row(r) for r in rows]
+
+
+def get_style_for_org(style_id: int, org_id: int) -> dict | None:
+    with engine.connect() as conn:
+        r = conn.execute(text('''
+            SELECT id, code, name, active, created_at FROM styles
+            WHERE id = :id AND org_id = :org_id
+        '''), {"id": style_id, "org_id": org_id}).fetchone()
+        if r is None:
+            return None
+        st = _style_row(r)
+        st["operations"] = _style_operations(conn, style_id)
+    return st
+
+
+def create_style(org_id: int, user_id: int, code: str, name: str | None) -> tuple[str, dict | None]:
+    """("ok", style) or ("code_taken", None)."""
+    try:
+        with engine.begin() as conn:
+            r = conn.execute(text('''
+                INSERT INTO styles (org_id, code, name, created_by)
+                VALUES (:org_id, :code, :name, :user_id)
+                RETURNING id, code, name, active, created_at
+            '''), {"org_id": org_id, "code": code, "name": name, "user_id": user_id}).fetchone()
+        st = _style_row(r)
+        st["operations"] = []
+        return "ok", st
+    except IntegrityError:
+        return "code_taken", None
+
+
+def update_style(org_id: int, style_id: int, fields: dict) -> tuple[str, dict | None]:
+    """PATCH code / name / active. Statuses: ok / not_found / no_fields / code_taken / running."""
+    updates = {k: v for k, v in fields.items() if k in STYLE_FIELDS}
+    if not updates:
+        return "no_fields", None
+    set_clause = ", ".join(f"{k} = :{k}" for k in updates)   # keys from the whitelist only
+    try:
+        with engine.begin() as conn:
+            if updates.get("active") is False and conn.execute(text('''
+                SELECT 1 FROM line_style_runs
+                WHERE style_id = :id AND org_id = :org_id AND ended_at IS NULL
+            '''), {"id": style_id, "org_id": org_id}).first():
+                return "running", None
+            r = conn.execute(text(f'''
+                UPDATE styles SET {set_clause}
+                WHERE id = :id AND org_id = :org_id
+                RETURNING id, code, name, active, created_at
+            '''), {**updates, "id": style_id, "org_id": org_id}).fetchone()
+            if r is None:
+                return "not_found", None
+            st = _style_row(r)
+            st["operations"] = _style_operations(conn, style_id)
+            return "ok", st
+    except IntegrityError:
+        return "code_taken", None
+
+
+def replace_style_operations(org_id: int, style_id: int, ops: list) -> tuple[str, list | None]:
+    """Replace a style's operation bulletin in one transaction.
+
+    `ops` is the full ordered list of {"id"?, "name", "standard_time_ms"}. A row with the id of
+    one of this style's operations updates it (station mappings keep pointing at it); a row
+    without id is a new operation. Operations left out are deleted, or deactivated if pieces
+    already reference them (so those pieces keep their operation); their station mappings go.
+    Changing a standard only affects pieces ingested from now on.
+    Statuses: ok / not_found / bad_id (an id that isn't one of this style's operations).
+    """
+    with engine.begin() as conn:
+        if conn.execute(text('''
+            SELECT 1 FROM styles WHERE id = :id AND org_id = :org_id FOR UPDATE
+        '''), {"id": style_id, "org_id": org_id}).first() is None:
+            return "not_found", None
+        existing = {r.id for r in conn.execute(text('''
+            SELECT id FROM style_operations WHERE style_id = :style_id AND active
+        '''), {"style_id": style_id}).fetchall()}
+        keep = set()
+        for op in ops:
+            if op.get("id") is not None:
+                if op["id"] not in existing or op["id"] in keep:
+                    return "bad_id", None
+                keep.add(op["id"])
+        for seq, op in enumerate(ops, start=1):
+            params = {"style_id": style_id, "org_id": org_id, "seq": seq,
+                      "name": op["name"], "std": op["standard_time_ms"]}
+            if op.get("id") is not None:
+                conn.execute(text('''
+                    UPDATE style_operations SET seq = :seq, name = :name, standard_time_ms = :std
+                    WHERE id = :id AND style_id = :style_id
+                '''), {**params, "id": op["id"]})
+            else:
+                conn.execute(text('''
+                    INSERT INTO style_operations (org_id, style_id, seq, name, standard_time_ms)
+                    VALUES (:org_id, :style_id, :seq, :name, :std)
+                '''), params)
+        gone = list(existing - keep)
+        if gone:
+            conn.execute(text('''
+                DELETE FROM station_operations WHERE operation_id = ANY(:ids)
+            '''), {"ids": gone})
+            used = {r.operation_id for r in conn.execute(text('''
+                SELECT DISTINCT operation_id FROM pieces
+                WHERE org_id = :org_id AND operation_id = ANY(:ids)
+            '''), {"org_id": org_id, "ids": gone}).fetchall()}
+            if used:
+                conn.execute(text('''
+                    UPDATE style_operations SET active = FALSE WHERE id = ANY(:ids)
+                '''), {"ids": list(used)})
+            unused = [i for i in gone if i not in used]
+            if unused:
+                conn.execute(text("DELETE FROM style_operations WHERE id = ANY(:ids)"), {"ids": unused})
+        return "ok", _style_operations(conn, style_id)
+
+
+def _restamp_line_pieces(conn, org_id: int, line_id: int, style_id: int, since) -> int:
+    """Give this line's pieces since `since` the standards of `style_id` (backdated changeover)."""
+    r = conn.execute(text('''
+        UPDATE pieces p
+        SET style_id = :style_id, operation_id = m.operation_id, standard_time_ms = m.std
+        FROM (
+            SELECT ls.machine_id, op.id AS operation_id, op.standard_time_ms AS std
+            FROM line_stations ls
+            LEFT JOIN station_operations so
+                   ON so.line_station_id = ls.id AND so.style_id = :style_id AND so.org_id = :org_id
+            LEFT JOIN style_operations op ON op.id = so.operation_id AND op.active
+            WHERE ls.line_id = :line_id
+        ) m
+        WHERE p.org_id = :org_id AND p.line_id = :line_id
+          AND p.received_at >= :since AND p.machine_id = m.machine_id
+    '''), {"org_id": org_id, "line_id": line_id, "style_id": style_id, "since": since})
+    return r.rowcount
+
+
+def _open_run(conn, line_id: int):
+    return conn.execute(text('''
+        SELECT id, style_id, started_at FROM line_style_runs
+        WHERE line_id = :line_id AND ended_at IS NULL
+    '''), {"line_id": line_id}).fetchone()
+
+
+def set_line_style(org_id: int, user_id: int, line_id: int, style_id: int,
+                   started_at=None) -> tuple[str, dict | None]:
+    """Changeover: the line runs `style_id` from `started_at` (default now).
+
+    started_at may be up to MAX_STYLE_BACKDATE_H in the past but not before the start of the
+    run it replaces; the line's pieces since then are re-stamped with the new style's standards.
+    Statuses: ok / not_found (line) / bad_style / bad_time.
+    """
+    with engine.begin() as conn:
+        if conn.execute(text('''
+            SELECT 1 FROM lines WHERE id = :line_id AND org_id = :org_id FOR UPDATE
+        '''), {"line_id": line_id, "org_id": org_id}).first() is None:
+            return "not_found", None
+        if conn.execute(text('''
+            SELECT 1 FROM styles WHERE id = :style_id AND org_id = :org_id AND active
+        '''), {"style_id": style_id, "org_id": org_id}).first() is None:
+            return "bad_style", None
+        now = conn.execute(text("SELECT now()")).scalar()
+        start = started_at or now
+        if start > now + timedelta(minutes=1) or start < now - timedelta(hours=MAX_STYLE_BACKDATE_H):
+            return "bad_time", None
+        start = min(start, now)
+        cur = _open_run(conn, line_id)
+        if cur is not None:
+            if start < cur.started_at:
+                return "bad_time", None
+            if cur.style_id == style_id and started_at is None:
+                return "ok", {"run_id": cur.id, "restamped_pieces": 0, "unchanged": True}
+            if start == cur.started_at:
+                # Replacing the open run from its very start: it never really ran.
+                conn.execute(text("DELETE FROM line_style_runs WHERE id = :id"), {"id": cur.id})
+            else:
+                conn.execute(text("UPDATE line_style_runs SET ended_at = :t WHERE id = :id"),
+                             {"t": start, "id": cur.id})
+        run_id = conn.execute(text('''
+            INSERT INTO line_style_runs (org_id, line_id, style_id, started_at, created_by)
+            VALUES (:org_id, :line_id, :style_id, :start, :user_id)
+            RETURNING id
+        '''), {"org_id": org_id, "line_id": line_id, "style_id": style_id,
+               "start": start, "user_id": user_id}).scalar()
+        restamped = _restamp_line_pieces(conn, org_id, line_id, style_id, start) if start < now else 0
+        return "ok", {"run_id": run_id, "restamped_pieces": restamped, "unchanged": False}
+
+
+def end_line_style(org_id: int, line_id: int) -> str:
+    """Stop the line's current style (no style from now). Statuses: ok / not_found / no_run."""
+    with engine.begin() as conn:
+        if conn.execute(text('''
+            SELECT 1 FROM lines WHERE id = :line_id AND org_id = :org_id FOR UPDATE
+        '''), {"line_id": line_id, "org_id": org_id}).first() is None:
+            return "not_found"
+        r = conn.execute(text('''
+            UPDATE line_style_runs SET ended_at = now()
+            WHERE line_id = :line_id AND org_id = :org_id AND ended_at IS NULL
+        '''), {"line_id": line_id, "org_id": org_id})
+        return "ok" if r.rowcount else "no_run"
+
+
+def set_station_operation(org_id: int, line_id: int, station_id: int, style_id: int,
+                          operation_id: int | None) -> tuple[str, dict | None]:
+    """Map (or with operation_id None, unmap) the operation a station does for a style.
+
+    If the line is running that style now, this station's pieces in the current run (at most
+    MAX_STYLE_BACKDATE_H back) that have no standard yet get it, so mapping stations a few
+    minutes after a changeover loses nothing. Pieces that already have a standard are kept.
+    Statuses: ok / not_found (line or station) / bad_style / bad_operation.
+    """
+    with engine.begin() as conn:
+        st = conn.execute(text('''
+            SELECT ls.id, ls.machine_id FROM line_stations ls
+            JOIN lines l ON l.id = ls.line_id
+            WHERE ls.id = :station_id AND ls.line_id = :line_id AND l.org_id = :org_id
+        '''), {"station_id": station_id, "line_id": line_id, "org_id": org_id}).fetchone()
+        if st is None:
+            return "not_found", None
+        if conn.execute(text('''
+            SELECT 1 FROM styles WHERE id = :style_id AND org_id = :org_id
+        '''), {"style_id": style_id, "org_id": org_id}).first() is None:
+            return "bad_style", None
+        if operation_id is None:
+            conn.execute(text('''
+                DELETE FROM station_operations WHERE line_station_id = :sid AND style_id = :style_id
+            '''), {"sid": station_id, "style_id": style_id})
+            return "ok", {"operation": None, "filled_pieces": 0}
+        op = conn.execute(text('''
+            SELECT id, seq, name, standard_time_ms FROM style_operations
+            WHERE id = :op_id AND style_id = :style_id AND org_id = :org_id AND active
+        '''), {"op_id": operation_id, "style_id": style_id, "org_id": org_id}).fetchone()
+        if op is None:
+            return "bad_operation", None
+        conn.execute(text('''
+            INSERT INTO station_operations (org_id, line_station_id, style_id, operation_id)
+            VALUES (:org_id, :sid, :style_id, :op_id)
+            ON CONFLICT (line_station_id, style_id) DO UPDATE SET operation_id = EXCLUDED.operation_id
+        '''), {"org_id": org_id, "sid": station_id, "style_id": style_id, "op_id": operation_id})
+        filled = 0
+        run = _open_run(conn, line_id)
+        if run is not None and run.style_id == style_id:
+            filled = conn.execute(text('''
+                UPDATE pieces
+                SET style_id = :style_id, operation_id = :op_id, standard_time_ms = :std
+                WHERE org_id = :org_id AND line_id = :line_id AND machine_id = :machine_id
+                  AND standard_time_ms IS NULL
+                  AND received_at >= GREATEST(CAST(:since AS TIMESTAMPTZ),
+                                              now() - make_interval(hours => :max_h))
+            '''), {"style_id": style_id, "op_id": op.id, "std": op.standard_time_ms,
+                   "org_id": org_id, "line_id": line_id, "machine_id": st.machine_id,
+                   "since": run.started_at, "max_h": MAX_STYLE_BACKDATE_H}).rowcount
+        return "ok", {"operation": _operation_row(op), "filled_pieces": filled}
 
 
 # ============================================================
@@ -1479,7 +1831,9 @@ def get_operator_today(operator_id: int, org_id: int) -> dict:
                    SUM(total_cycle_time_ms)        AS sum_cycle_ms,
                    SUM(adjustment_count)           AS adjustments,
                    MIN(received_at)                AS first_piece_at,
-                   MAX(received_at)                AS last_piece_at
+                   MAX(received_at)                AS last_piece_at,
+                   SUM(standard_time_ms) FILTER (WHERE status = 'COMPLETED') AS earned_ms,
+                   COUNT(*) FILTER (WHERE standard_time_ms IS NULL)          AS without_standard
             FROM pieces
             WHERE org_id = :org_id AND operator_id = :operator_id
               AND received_at >= {DAY_START_SQL}
@@ -1555,6 +1909,13 @@ def get_operator_today(operator_id: int, org_id: int) -> dict:
         "sessions_today":      sessions_today,
         "attended_ms":         attended_ms,
         "pieces_per_attended_hour": (pieces / attended_h) if attended_h and attended_h >= 0.1 else None,
+        # Phase 4.1: standard minutes earned (completed pieces) / logged-in time.
+        "earned_ms":           int(k.earned_ms or 0),
+        # None until some piece today carried a standard and there is >= 6 min logged in.
+        "efficiency_pct":      (int(k.earned_ms or 0) * 100.0 / attended_ms)
+                               if (attended_h and attended_h >= 0.1
+                                   and pieces > int(k.without_standard or 0)) else None,
+        "pieces_without_standard": int(k.without_standard or 0),
         "hourly":   [{"hour": int(r.hour), "piece_count": int(r.piece_count)} for r in hourly],
         "machines": [{
             "machine_id":               r.machine_id,

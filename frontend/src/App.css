@@ -1393,6 +1393,54 @@ form h3 {
 }
 
 
+/* ============================================================
+ * Standard times (Phase 4.1)
+ * ============================================================ */
+.style-table__line + .style-table__line::before { content: ", "; color: var(--text-secondary); }
+
+.style-form,
+.style-bar__form,
+.paste-bulletin__controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--space-4);
+}
+.style-form__field,
+.style-bar__field { flex: 1 1 220px; max-width: 360px; margin-bottom: 0; }
+.paste-bulletin__controls { align-items: center; margin-bottom: var(--space-2); }
+
+.bulletin-table td { vertical-align: middle; }
+.bulletin-table .data-table__actions { white-space: nowrap; }
+.bulletin-table .data-table__actions .btn + .btn { margin-left: var(--space-2); }
+.bulletin-table__input,
+.station-op__select {
+    width: 100%;
+    padding: var(--space-2) var(--space-3);
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    font-size: var(--fs-sm);
+}
+.bulletin-table__input--num { max-width: 110px; font-variant-numeric: tabular-nums; }
+
+.style-bar {
+    border-left: 3px solid var(--accent-primary);
+    padding-left: var(--space-4);
+}
+.style-bar__current { margin-bottom: var(--space-3); }
+.style-bar__stop { margin-left: var(--space-3); }
+
+.station-op {
+    margin-top: var(--space-2);
+    padding: var(--space-2) 0;
+    border-top: 1px solid var(--border-color);
+}
+.station-op__name { font-weight: 500; }
+.station-op__std { margin-top: var(--space-1); font-variant-numeric: tabular-nums; }
+
+
 /* ----- Motion: respect the OS "reduce motion" setting ------------------- */
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {

@@ -109,6 +109,12 @@ function LineCard({ line }) {
                 </span>
             </div>
 
+            <p className="text-sm" style={{ marginTop: "calc(-1 * var(--space-1))" }}>
+                <span className="text-muted">Style: </span>
+                {line.style ? <Link to={`/styles/${line.style.id}`} className="text-highlight">{line.style.code}</Link>
+                            : <span className="text-faint">none</span>}
+            </p>
+
             {line.description && (
                 <p className="text-sm text-muted" style={{ marginTop: "calc(-1 * var(--space-1))" }}>
                     {line.description}

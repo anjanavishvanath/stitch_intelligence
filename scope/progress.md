@@ -125,7 +125,7 @@ auto-logs out; the piece belongs to the operator logged in when it started.
 - ✅ MQTT: per-device dynsec role `device-<MAC>` (publish only to its own pieces topic),
   replacing the shared `device` role. Migration script `backend/scripts/migrate_device_roles.py`.
 - 🔭 3.4b: operator **name** on the LCD (needs a backend → device MQTT topic + ACL).
-- 🚧 Operator sessions (login/logout events) for attended time: moved to Phase 4.0 below.
+- ✅ Operator sessions (login/logout events) for attended time: shipped as Phase 4.0 below.
 
 **Done when:** a piece arriving at the dashboard shows which operator sewed
 it, and the operators page can register / deactivate badges.
@@ -151,7 +151,7 @@ Proposal: https://claude.ai/artifact/XPeAgHHfmGycP2TLByjQqC
   to 30 s) retries forever; before this the node stayed offline after any AP outage.
 - 🔭 Flash-backed outbox so a reboot during an outage loses nothing (overlaps Phase 7
   "store-and-forward").
-- 🚧 Operator sessions (login/logout events) for attended time: Phase 4.0 below.
+- ✅ Operator sessions (login/logout events) for attended time: Phase 4.0 below.
 
 ---
 
@@ -159,30 +159,44 @@ Proposal: https://claude.ai/artifact/XPeAgHHfmGycP2TLByjQqC
 
 This is the North Star. Depends on Phase 3.4 for operator attribution.
 
-### 4.0 Operator sessions 🚧 (built 2026-12-19, not deployed)
+### 4.0 Operator sessions ✅ (deployed + bench-verified 2026-12-20)
 Attended time is the denominator of operator efficiency (standard minutes ÷ attended
 minutes). Plan: https://claude.ai/artifact/FgtyZC8hKyjfQBGyWuQStL (approved 2026-12-19).
-- 🚧 Firmware: badge login/logout (incl. swap and idle auto-logout) and one `boot` event per
+- ✅ Firmware: badge login/logout (incl. swap and idle auto-logout) and one `boot` event per
   boot go through the existing outbox to `stitch/device/<MAC>/sessions`. Piece JSON unchanged.
-- 🚧 Broker: per-device role also allows the sessions topic (`broker_admin.py`); existing
+- ✅ Broker: per-device role also allows the sessions topic (`broker_admin.py`); existing
   roles get it from `backend/scripts/add_sessions_acl.py`. Must run before new firmware.
-- 🚧 Migration `004_operator_sessions`: one row per login, snapshot of org/machine/line/operator,
+- ✅ Migration `004_operator_sessions`: one row per login, snapshot of org/machine/line/operator,
   one open session per device, idempotent on (device_mac, boot_id, login_seq).
-- 🚧 Ingestor + API: idle logout ends at the last stitch; a reboot closes the old session at
+- ✅ Ingestor + API: idle logout ends at the last stitch; a reboot closes the old session at
   its last piece; attended time today merged with `range_agg`; `GET /api/operators/<id>/sessions`;
   current operator from the open session; badge back-fill covers sessions.
-- 🚧 Dashboard: "Logged in today" + pieces per logged-in hour and a 7-day login list on the
+- ✅ Dashboard: "Logged in today" + pieces per logged-in hour and a 7-day login list on the
   operator page; "since 08:14" / unregistered badge on the machine card.
 - Tests: `test_sessions.py` (44 checks) + `test_tenancy.py` pass; dbmate up/rollback/up equals
   `init_schema.sql`; simulator → local Mosquitto 2.0 → ingestor end to end; `state.c` +
   outbox host-tested with ASan. Firmware not compiled in the cloud container (no ESP-IDF).
+- Bench (2026-12-20): login/logout, badge swap and reboot closing the old session all
+  verified on prod (Neon rows + operator page).
 - Deploy order: migration (CI) → backend → `add_sessions_acl.py --apply` → frontend → firmware.
 
-### 4.1 Standard times
-- 🔭 `sku` table (SKU / garment style) with target `standard_time_ms` per
-  station + per operator skill level (optional).
-- 🔭 Attach `sku_id` to a line (or to a shift on a line) so each piece is
-  compared against the right baseline.
+### 4.1 Standard times 🚧 (built 2026-12-20, not deployed)
+Plan: https://claude.ai/artifact/RARReBqMojT4yupXfmK7H3 (approved 2026-12-20).
+- 🚧 Migration `005_standard_times`: `styles`, `style_operations` (operation bulletin with
+  `standard_time_ms`), `line_style_runs` (which style a line runs since when),
+  `station_operations` (station → operation per style); `pieces` gets `style_id`,
+  `operation_id`, `standard_time_ms` snapshotted at ingest from the run covering the piece's time.
+- 🚧 API: styles CRUD (deactivate, no delete), bulletin replace keeping ids, changeover with
+  optional backdate up to 24 h (re-stamps that line), station mapping (fills that station's
+  pieces in the current run that have no standard), efficiency on operator `today`,
+  performance % per station on line detail.
+- 🚧 Dashboard: new Styles page + bulletin editor with paste from Excel (seconds or SMV);
+  line detail shows the running style, changeover form and an operation dropdown per station;
+  operator page "Efficiency today" KPI; style shown on line cards.
+- Deferred: operator skill levels (needs a learning-curve policy), shift schedules (4.2).
+- Tests: `test_standards.py` (60 checks) + `test_sessions.py` + `test_tenancy.py` pass;
+  dbmate up/rollback/up equals `init_schema.sql`.
+- Deploy order: migration (CI) → backend → frontend. No firmware or broker change.
 
 ### 4.2 Operator efficiency views
 - 🔭 Per-operator dashboard: pieces/hour, avg cycle time, % of standard

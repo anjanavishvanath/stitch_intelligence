@@ -17,6 +17,10 @@
 BEGIN;
 DROP TABLE IF EXISTS operator_sessions   CASCADE;
 DROP TABLE IF EXISTS pieces              CASCADE;
+DROP TABLE IF EXISTS station_operations  CASCADE;
+DROP TABLE IF EXISTS line_style_runs     CASCADE;
+DROP TABLE IF EXISTS style_operations    CASCADE;
+DROP TABLE IF EXISTS styles              CASCADE;
 DROP TABLE IF EXISTS line_stations       CASCADE;
 DROP TABLE IF EXISTS operators           CASCADE;
 DROP TABLE IF EXISTS lines               CASCADE;

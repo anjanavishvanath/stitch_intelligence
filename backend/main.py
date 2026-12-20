@@ -21,6 +21,11 @@ from utilities.device_helpers import (
     list_lines, create_line_route, get_line_route, update_line_route,
     delete_line_route, add_station_route, remove_station_route, move_station_route,
 )
+from utilities.style_helpers import (
+    list_styles_route, get_style_route, create_style_route, update_style_route,
+    replace_operations_route, set_line_style_route, end_line_style_route,
+    set_station_operation_route,
+)
 from utilities.operator_helpers import (
     list_operators_route, create_operator_route, get_operator_route,
     update_operator_route, unknown_badges_route, operator_sessions_route,
@@ -253,6 +258,48 @@ def update_operator_endpoint(operator_id):
 @org_required(ANY_ROLE)
 def operator_sessions_endpoint(operator_id):
     return operator_sessions_route(operator_id)
+
+# --- STANDARD TIMES (Phase 4.1) --------------------------------------------
+# Styles are deactivated (PATCH active=false), never deleted, so past pieces keep them.
+@app.route('/api/styles', methods=['GET'])
+@org_required(ANY_ROLE)
+def list_styles_endpoint():
+    return list_styles_route()
+
+@app.route('/api/styles', methods=['POST'])
+@org_required(EDITORS)
+def create_style_endpoint():
+    return create_style_route()
+
+@app.route('/api/styles/<int:style_id>', methods=['GET'])
+@org_required(ANY_ROLE)
+def get_style_endpoint(style_id):
+    return get_style_route(style_id)
+
+@app.route('/api/styles/<int:style_id>', methods=['PATCH'])
+@org_required(EDITORS)
+def update_style_endpoint(style_id):
+    return update_style_route(style_id)
+
+@app.route('/api/styles/<int:style_id>/operations', methods=['PUT'])
+@org_required(EDITORS)
+def replace_operations_endpoint(style_id):
+    return replace_operations_route(style_id)
+
+@app.route('/api/lines/<int:line_id>/style', methods=['POST'])
+@org_required(EDITORS)
+def set_line_style_endpoint(line_id):
+    return set_line_style_route(line_id)
+
+@app.route('/api/lines/<int:line_id>/style', methods=['DELETE'])
+@org_required(EDITORS)
+def end_line_style_endpoint(line_id):
+    return end_line_style_route(line_id)
+
+@app.route('/api/lines/<int:line_id>/stations/<int:station_id>/operation', methods=['PUT'])
+@org_required(EDITORS)
+def set_station_operation_endpoint(line_id, station_id):
+    return set_station_operation_route(line_id, station_id)
 
 if __name__ == '__main__':
     app.run(host="0.0.0.0", port=5000)

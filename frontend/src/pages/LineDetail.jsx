@@ -4,6 +4,7 @@ import api from "../api";
 import { PageSkeleton } from "../components/Skeleton";
 import { useAuth } from "../utilities/AuthProvider";
 import { canEdit } from "../utilities/roles";
+import { fmtSec, fmtClock, fmtDay } from "../utilities/format";
 
 const REFRESH_MS = 4000;
 
@@ -13,18 +14,22 @@ export default function LineDetail() {
     const navigate      = useNavigate();
     const [line, setLine]           = useState(null);
     const [machines, setMachines]   = useState([]);   // for the "add station" picker
+    const [styles, setStyles]       = useState([]);   // for the changeover picker (Phase 4.1)
+    const [operations, setOperations] = useState([]); // bulletin of the style running now
     const [loading, setLoading]     = useState(true);
     const [err, setErr]             = useState("");
     const pollRef = useRef(null);
 
     const refresh = async () => {
         try {
-            const [lRes, mRes] = await Promise.all([
+            const [lRes, mRes, sRes] = await Promise.all([
                 api.get(`/lines/${id}`),
                 api.get(`/machines`),
+                api.get(`/styles`),
             ]);
             setLine(lRes.data);
             setMachines(mRes.data.machines ?? []);
+            setStyles(sRes.data ?? []);
             setErr("");
         } catch (e) {
             setErr(e.response?.status === 404 ? "Line not found" : (e.message || "Failed to load"));
@@ -32,6 +37,15 @@ export default function LineDetail() {
             setLoading(false);
         }
     };
+
+    // Operations of the running style, for each station's dropdown. Reloaded on changeover.
+    const runStyleId = line?.style_run?.style?.id ?? null;
+    useEffect(() => {
+        if (!runStyleId) { setOperations([]); return; }
+        api.get(`/styles/${runStyleId}`)
+           .then(res => setOperations(res.data.operations ?? []))
+           .catch(e => console.log("style load failed:", e));
+    }, [runStyleId]);
 
     useEffect(() => {
         refresh();
@@ -82,6 +96,8 @@ export default function LineDetail() {
                 </div>
             </header>
 
+            <StyleBar line={line} styles={styles} editable={editable} onChanged={refresh} />
+
             {editable && (
                 <AddStation
                     availableMachines={availableMachines}
@@ -109,6 +125,8 @@ export default function LineDetail() {
                                 isLast={i === line.stations.length - 1}
                                 onChanged={refresh}
                                 editable={editable}
+                                styleId={runStyleId}
+                                operations={operations}
                             />
                         ))}
                     </div>
@@ -129,7 +147,7 @@ export default function LineDetail() {
 /* ============================================================
  * One station card in the left→right strip
  * ============================================================ */
-function StationCard({ station, lineId, isFirst, isLast, onChanged, editable }) {
+function StationCard({ station, lineId, isFirst, isLast, onChanged, editable, styleId, operations }) {
     const roll   = station.rollup ?? {};
     const online = isFresh(roll.last_piece_at);
 
@@ -171,6 +189,11 @@ function StationCard({ station, lineId, isFirst, isLast, onChanged, editable }) 
                 {online ? "producing" : "idle"}
             </p>
 
+            {styleId && (
+                <StationOperation station={station} lineId={lineId} styleId={styleId}
+                                  operations={operations} editable={editable} onChanged={onChanged} />
+            )}
+
             <div className="stat-grid">
                 <Stat label="Pieces today"  value={roll.pieces_today ?? 0} />
                 <Stat label="Avg cycle"     value={fmtMs(roll.avg_cycle_time_ms)} />
@@ -186,6 +209,119 @@ function StationCard({ station, lineId, isFirst, isLast, onChanged, editable }) 
                 </button>
             </div>}
         </article>
+    );
+}
+
+
+/* ============================================================
+ * Standard times (Phase 4.1): which style the line runs, which operation a station does
+ * ============================================================ */
+function StyleBar({ line, styles, editable, onChanged }) {
+    const run = line.style_run;
+    const [styleId, setStyleId] = useState("");
+    const [backdate, setBackdate] = useState("");   // datetime-local, browser time zone
+    const [busy, setBusy] = useState(false);
+    const [msg, setMsg] = useState("");
+    const choices = styles.filter(s => s.active && s.id !== run?.style?.id);
+
+    const change = async (e) => {
+        e.preventDefault();
+        if (!styleId) return;
+        setBusy(true); setMsg("");
+        try {
+            const body = { style_id: Number(styleId) };
+            if (backdate) body.started_at = new Date(backdate).toISOString();
+            const res = await api.post(`/lines/${line.id}/style`, body);
+            const n = res.data?.restamped_pieces ?? 0;
+            setMsg(n ? `Style changed. ${n} piece${n === 1 ? "" : "s"} since then now use the new standards.` : "Style changed.");
+            setStyleId(""); setBackdate("");
+            onChanged();
+        } catch (e) {
+            setMsg(`Error: ${e.response?.data?.msg || e.message}`);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const stop = async () => {
+        if (!confirm(`Stop running ${run.style.code} on ${line.name}? New pieces will have no standard.`)) return;
+        try { await api.delete(`/lines/${line.id}/style`); onChanged(); }
+        catch (e) { setMsg(`Error: ${e.response?.data?.msg || e.message}`); }
+    };
+
+    return (
+        <section className="section style-bar">
+            <div className="style-bar__current">
+                <span className="text-muted">Running style: </span>
+                {run ? (
+                    <>
+                        <Link to={`/styles/${run.style.id}`} className="text-highlight">{run.style.code}</Link>
+                        {run.style.name && <span className="text-muted"> {run.style.name}</span>}
+                        <span className="text-faint"> · since {fmtDay(run.started_at)} {fmtClock(run.started_at)}</span>
+                        {editable && <button className="btn btn-ghost btn-sm style-bar__stop" onClick={stop}>Stop</button>}
+                    </>
+                ) : (
+                    <span className="text-faint">none, so pieces on this line have no standard yet</span>
+                )}
+            </div>
+            {editable && (
+                <form onSubmit={change} className="style-bar__form">
+                    <div className="form-group style-bar__field">
+                        <label>{run ? "Change to" : "Start running"}</label>
+                        <select value={styleId} onChange={e => setStyleId(e.target.value)} disabled={busy}>
+                            <option value="">{choices.length ? "— Select a style —" : "— No other active styles —"}</option>
+                            {choices.map(s => <option key={s.id} value={s.id}>{s.code}{s.name ? ` (${s.name})` : ""}</option>)}
+                        </select>
+                    </div>
+                    <div className="form-group style-bar__field">
+                        <label>Since (optional, up to 24 h back)</label>
+                        <input type="datetime-local" value={backdate} onChange={e => setBackdate(e.target.value)} disabled={busy} />
+                    </div>
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !styleId}>
+                        {busy ? "Changing…" : "Change style"}
+                    </button>
+                </form>
+            )}
+            {msg && <p className={msg.startsWith("Error") ? "error-msg" : "success-msg"}>{msg}</p>}
+        </section>
+    );
+}
+
+function StationOperation({ station, lineId, styleId, operations, editable, onChanged }) {
+    const op = station.operation;
+    const perf = station.rollup?.performance_pct;
+
+    const pick = async (value) => {
+        try {
+            await api.put(`/lines/${lineId}/stations/${station.station_id}/operation`,
+                          { style_id: styleId, operation_id: value ? Number(value) : null });
+            onChanged();
+        } catch (e) {
+            alert(e.response?.data?.msg || e.message);
+        }
+    };
+
+    return (
+        <div className="station-op">
+            {editable ? (
+                <select className="station-op__select" value={op?.id ?? ""} onChange={e => pick(e.target.value)}>
+                    <option value="">— No operation —</option>
+                    {operations.map(o => <option key={o.id} value={o.id}>{o.seq}. {o.name}</option>)}
+                </select>
+            ) : (
+                <div className="station-op__name">{op ? `${op.seq}. ${op.name}` : <span className="text-faint">No operation</span>}</div>
+            )}
+            {op && (
+                <div className="station-op__std text-sm">
+                    <span className="text-muted">Standard </span>{fmtSec(op.standard_time_ms)}
+                    {perf != null && (
+                        <span className={`station-op__perf ${perf >= 100 ? "text-success" : perf >= 80 ? "text-warning" : "text-error"}`}>
+                            {" "}· {perf.toFixed(0)}% of standard
+                        </span>
+                    )}
+                </div>
+            )}
+        </div>
     );
 }
 
