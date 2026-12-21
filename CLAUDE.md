@@ -22,7 +22,8 @@ Everything runs on **Fly.io** as three separate apps sharing a region:
 
 **Database:** Neon Postgres (managed). Tables (see `sql/init_schema.sql`):
 `organizations`, `users`, `invitations`, `refresh_tokens`, `provisioning_tokens`,
-`machines`, `devices`, `lines`, `line_stations`, `operators`, `pieces`, `operator_sessions`. No TimescaleDB — plain
+`machines`, `devices`, `lines`, `line_stations`, `operators`, `pieces`, `operator_sessions`,
+`styles`, `style_operations`, `line_style_runs`, `station_operations`. No TimescaleDB — plain
 Postgres. Every org-owned table carries `org_id` (FK to `organizations`). Pieces are
 indexed on `(org_id | device_mac | machine_id | line_id | operator_id, received_at DESC)`,
 with FK `ON DELETE SET NULL` for the machine/line/operator snapshots. `pieces.received_at` is
@@ -64,6 +65,7 @@ Stitch_Intelligence/
 │   │   ├── db_helpers.py           # All SQL (API + ingestor), every query scoped by org_id
 │   │   ├── device_helpers.py       # SLPT generation, activation, machine/line/station handlers
 │   │   ├── operator_helpers.py     # /api/operators handlers (CRUD, unknown badges, today's numbers)
+│   │   ├── style_helpers.py        # /api/styles + line changeover + station operation handlers (Phase 4.1)
 │   │   ├── badge_uid.py            # NFC badge UID normalising (shared by API + ingestor)
 │   │   └── broker_admin.py         # Mosquitto dynsec control client (per-device client + role device-<MAC>)
 │   ├── scripts/
@@ -72,7 +74,8 @@ Stitch_Intelligence/
 │   │   └── add_sessions_acl.py      # One-off (Phase 4.0): add the sessions ACL to every device role
 │   ├── test_scripts/
 │   │   ├── test_tenancy.py          # org isolation, auth, devices, pieces, operators
-│   │   └── test_sessions.py         # operator sessions (Phase 4.0); needs a fresh schema
+│   │   ├── test_sessions.py         # operator sessions (Phase 4.0); needs a fresh schema
+│   │   └── test_standards.py        # styles, standards, changeovers, efficiency (Phase 4.1); fresh schema
 │   └── fly.toml
 ├── frontend/
 │   ├── src/
@@ -87,12 +90,14 @@ Stitch_Intelligence/
 │   │   │   ├── OrgsPage.jsx        # Platform admin: create orgs + first-admin invite
 │   │   │   ├── Dashboard.jsx       # KPI strip + line tiles + inline-SVG hourly throughput chart
 │   │   │   ├── LinesPage.jsx       # Line list
-│   │   │   ├── LineDetail.jsx      # Station strip with bottleneck highlight, add/remove/reorder
+│   │   │   ├── LineDetail.jsx      # Running style + changeover, station strip with operation/standard, bottleneck, add/remove/reorder
+│   │   │   ├── StylesPage.jsx      # Style list + create (Phase 4.1)
+│   │   │   ├── StyleDetail.jsx     # Operation bulletin editor + paste from spreadsheet
 │   │   │   ├── MachinesPage.jsx    # Machine CRUD + device pair/unpair, current operator
 │   │   │   ├── OperatorsPage.jsx   # Operator roster, badge registration, unknown badges
 │   │   │   ├── OperatorDetail.jsx  # One operator: today's KPIs, logged-in time, per-machine comparison, hourly chart, logins
 │   │   │   └── SensorsPage.jsx     # Device list + provisioning (admin only)
-│   │   ├── App.jsx                 # Top nav (Dashboard/Lines/Machines/Operators/Sensors)
+│   │   ├── App.jsx                 # Top nav (Dashboard/Lines/Styles/Machines/Operators/Sensors)
 │   │   └── App.css                 # Custom design system — no Tailwind
 │   ├── vite.config.js              # Rolldown bundler
 │   └── fly.toml
@@ -323,6 +328,29 @@ unique index allows one open session per device. `db_helpers.insert_session_even
   else from the latest piece within 30 min (`source: "piece"`).
 - Registering a badge with `backfill_days` also fills `operator_id` on that badge's sessions.
 
+**Standard times (Phase 4.1).** A `style` (garment style / SKU, unique `code` per org) has an
+operation bulletin in `style_operations` (`seq`, `name`, `standard_time_ms` per piece; the UI
+enters seconds and shows SMV minutes). `line_style_runs` records which style a line runs and
+since when (one open run per line); `station_operations` maps (line station, style) to an
+operation, kept per style so switching back restores the mapping.
+- Ingest: `insert_piece` snapshots `style_id`, `operation_id` and `standard_time_ms` from the run
+  covering the piece's own `received_at` and the station's mapping (active operations only).
+  Any missing link leaves them NULL. Re-timing an operation only affects new pieces.
+- Bulletin edits (`PUT /api/styles/<id>/operations`, full ordered list) keep the ids of rows
+  sent with an id; operations left out are deleted, or deactivated if pieces use them, and
+  their station mappings are removed. Styles are deactivated, never deleted (not while running).
+- Changeover `POST /api/lines/<id>/style {style_id, started_at?}`: `started_at` may be up to
+  24 h back but not before the current run's start, and then re-stamps that line's pieces since
+  then. `DELETE /api/lines/<id>/style` stops the style. These are the only snapshot rewrites,
+  plus: mapping a station (`PUT /api/lines/<id>/stations/<sid>/operation`) fills pieces of that
+  station in the current run (max 24 h) that have no standard yet.
+- Efficiency (operator `today`): `efficiency_pct` = Σ `standard_time_ms` of COMPLETED pieces ÷
+  `attended_ms` × 100 (abandoned pieces earn nothing; None without >= 6 min logged in or without
+  any piece carrying a standard), plus `earned_ms` and `pieces_without_standard`. Line detail:
+  `style_run`, per station `operation` and `rollup.performance_pct` = Σ standard ÷ Σ cycle time of
+  today's completed pieces with a standard (ignores idle between pieces).
+- Reads for any role; writes (styles, bulletins, changeovers, mapping) for admin + supervisor.
+
 **Lines and stations.** A `line` has an ordered list of `line_stations`,
 each referencing one machine. `line_stations` has `UNIQUE(machine_id)` so a
 machine belongs to at most one line. Bottleneck detection: the station with
@@ -408,7 +436,7 @@ idf.py build flash monitor
 **Fly deploys:**
 ```bash
 fly deploy -c backend/fly.toml
-fly deploy -c frontend/fly.toml
+fly deploy -c fly.toml --build-arg VITE_API_BASE_URL=https://stitch-backend.fly.dev
 fly deploy -c mosquitto/fly.toml
 
 # Debugging a suspended frontend:
@@ -453,8 +481,8 @@ is the frozen original proposal and should not be edited.
 Headline: Phase 3 complete (machines, dashboard, lines + bottleneck
 detection). PCNT-based stitch counting shipped. **Phase 3.4 Operators +
 NFC shipped (migration 002, verified 2026-12-13)**. Phase 4 started with 4.0 operator
-sessions (migration 004). Next: 4.1 standard times, then operator/line efficiency and
-bottleneck trends. A maintenance module
+sessions (migration 004, verified 2026-12-20) and 4.1 standard times (migration 005). Next:
+4.2 operator efficiency views, then line efficiency and bottleneck trends. A maintenance module
 (Phase 5) is explicitly held until the analytics core is trusted in
 production.
 
@@ -475,8 +503,8 @@ production.
   where it matters (LVGL on core 1). ISRs are `IRAM_ATTR` and strictly
   deferred to tasks via queues.
 - Snapshot pattern: anything that could change later (pairing, line
-  assignment, operator) is snapshotted onto the `pieces` row at ingest time, not
-  joined live.
+  assignment, operator, style/operation/standard time) is snapshotted onto the `pieces` row at
+  ingest time, not joined live.
 - All times in firmware are **ms since boot** (`esp_timer_get_time()/1000`),
   not wall-clock. Backend converts to UTC on ingest using `NOW() AT TIME ZONE
   'UTC'` as the piece-received baseline.
